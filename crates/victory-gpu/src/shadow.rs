@@ -1338,6 +1338,27 @@ fn window_for(address: u64, end: u64) -> Option<(u64, u64)> {
     Some((start, len))
 }
 
+/// Opt-in: reuse any loose window covering the same cell when the exact
+/// `(start, len)` key misses. The title asks for both a 1 MiB reach and a
+/// 64 KiB reach at the same address, which otherwise builds two overlapping
+/// windows for one cell and wastes half the 256-slot ceiling.
+fn cell_cover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ROOT_VIEW_CELL_COVER"))
+}
+
+/// The smallest window already covering `[start, start + len)`, by its real
+/// key, if cell-cover reuse is enabled.
+fn covering_window(start: u64, len: u64) -> Option<((u64, u64), Arc<Shadow>)> {
+    if !cell_cover() {
+        return None;
+    }
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    map.range((start, 0)..=(start, u64::MAX))
+        .find(|(k, _)| k.1 >= len)
+        .map(|(k, s)| (*k, s.clone()))
+}
+
 fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
     let (start, len) = window_for(address, end)?;
     let key = (start, len);
@@ -1356,6 +1377,14 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
             // other.
             drop(map);
             touch();
+            return Some(shadow);
+        }
+        drop(map);
+        if let Some((cover_key, shadow)) = covering_window(start, len) {
+            LOOSE_USED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cover_key, IDLE_TICK.load(std::sync::atomic::Ordering::Relaxed));
             return Some(shadow);
         }
     }
@@ -1387,6 +1416,15 @@ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
             drop(map);
             drop(_only);
             touch();
+            return Some(shadow);
+        }
+        drop(map);
+        if let Some((cover_key, shadow)) = covering_window(start, len) {
+            drop(_only);
+            LOOSE_USED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cover_key, IDLE_TICK.load(std::sync::atomic::Ordering::Relaxed));
             return Some(shadow);
         }
     }
