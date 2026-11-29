@@ -469,6 +469,20 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     })
 }
 
+/// A select (`v_cndmask_b32`) on a mask the code holds as a number, not one it
+/// tracks as lanes (a constant bit pattern, or one loaded from memory): the
+/// lowering takes this lane's own bit of it, which is the console's bit only
+/// where host lanes are the console's. Such a program needs console lanes
+/// (trustno1 e399f154).
+fn selects_on_mask_data(st: &Structured, i: &Inst) -> bool {
+    let Fields::Valu(v) = &i.fields else {
+        return false;
+    };
+    i.name() == "v_cndmask_b32"
+        && matches!(v.src.get(2), Some(&Operand::Scalar { code, .. })
+            if i.read(Reg::S(code)).is_some_and(|m| !st.masks.contains_key(&m)))
+}
+
 /// Where half `h` (dword h / 2, the high half when odd) of the parameter
 /// whose first element is in row `a` comes from, when the console packs
 /// 16-bit values two per dword: a row and channel of `elements`, none for
@@ -592,6 +606,7 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
+                    || selects_on_mask_data(x.st, i)
             }) || {
                 // Masks held as numbers or constant lane sets: the lane
                 // tests its own bit by its console lane.
@@ -3830,7 +3845,17 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        // A register that holds a mask on some paths and a number on others
+        // is tracked as a mask, so its scalar ops were refused as "a lane
+        // mask read as data" (CS_TraceShadowRays_FullAdaptive s27/s31). When
+        // every input is a number the lowering has (and not EXEC), the result
+        // is the number the op makes, as on the console (VI-BR-PORT 783a54ca).
+        let numbers = !inst.reads.is_empty()
+            && inst.reads.iter().all(|r| {
+                !matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    && matches!(self.vals.get(&r.1), Some(Val::I32(_) | Val::Bit(_)))
+            });
+        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) && !numbers {
             return Err(LANE_MASK);
         }
         if matches!(

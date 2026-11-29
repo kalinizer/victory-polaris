@@ -68,19 +68,23 @@ fn build() -> &'static [u8; 32] {
         if !join_fix {
             tracing::warn!("VICTORY_JOIN_FIX=0: barycentric joins are refused again");
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, join_fix)
+        let guarded = victory_shader::resource::guarded_descriptors();
+        if !guarded {
+            tracing::warn!("VICTORY_GUARDED_DESCRIPTORS=0: descriptors read by all reaching lanes");
+        }
+        key(victory_shader::SOURCE_HASH, ENCODING, limit, join_fix, guarded)
     })
 }
 
 /// This file, whose `encode` and `decode` define the entries.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
-fn key(translator: &str, encoding: &[u8], limit: u32, join_fix: bool) -> [u8; 32] {
+fn key(translator: &str, encoding: &[u8], limit: u32, join_fix: bool, guarded: bool) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
     h.update(blake3::hash(encoding).as_bytes());
     h.update(&limit.to_le_bytes());
-    h.update(&[u8::from(join_fix)]);
+    h.update(&[u8::from(join_fix), u8::from(guarded)]);
     *h.finalize().as_bytes()
 }
 

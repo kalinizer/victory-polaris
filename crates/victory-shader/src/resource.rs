@@ -193,7 +193,7 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = t.descriptor(inst, op, site).map_err(fail)?;
                 first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
                 if let Source::Loaded { load, .. } = source
                     && let Some((_, a)) = out.scalar.iter().find(|s| s.0 == load)
@@ -344,6 +344,16 @@ struct Tracer<'a> {
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
 /// its negation where not.
 type Known = Vec<(Bool, bool)>;
+
+/// Whether the lanes that read a descriptor are those EXEC lets run the
+/// access, not all that reach it ([`Tracer::descriptor`]; on unless
+/// `VICTORY_GUARDED_DESCRIPTORS=0`). Taken without its early-outs a program's
+/// lanes that would have left walk on with EXEC clear, so reaching an access
+/// no longer says a lane runs it (VI-BR-PORT 30c29edf).
+pub fn guarded_descriptors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARDED_DESCRIPTORS").is_none_or(|v| v != "0"))
+}
 
 /// Whether some lane can satisfy all of `known`. The search gives up (yes)
 /// on many large conditions, as the reach of blocks deep in a program is,
@@ -1040,8 +1050,8 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, in block `at`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, at: usize) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, at site `(at, i)`.
+    fn descriptor(&self, inst: &Inst, op: &Operand, (at, i): Site) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1056,8 +1066,15 @@ impl<'a> Tracer<'a> {
         {
             words = raw.to_vec();
         }
-        // Only the lanes that reach the access read the descriptor.
+        // Only the lanes that reach the access read the descriptor, and of
+        // those only the ones EXEC lets run it (VICTORY_GUARDED_DESCRIPTORS=0:
+        // as before, reaching alone).
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
+        if guarded_descriptors()
+            && let Some(guard) = self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied().flatten())
+        {
+            known.push((guard, true));
+        }
         self.classify(&words, &mut Vec::new(), &mut known)
     }
 
