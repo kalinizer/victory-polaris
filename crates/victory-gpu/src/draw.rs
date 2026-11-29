@@ -1709,6 +1709,18 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // (rx580) Skip upstream ScreenProbes ray/trace/temporal/filter passes
+        // when VICTORY_GI_STANDIN_SKIP=1: Polaris has no ray tracing, so what
+        // these passes gather is near zero (black interiors, flat outdoors).
+        // Counter-clear passes stay active so indirect-arg buffers remain
+        // initialized.
+        if gi_standin_skip() && is_gi_skip_upstream(p) {
+            once!("VICTORY_GI_STANDIN_SKIP=1: skipping upstream ScreenProbes ray/filter dispatches");
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(list, self.pipeline, "dispatch");
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -3296,6 +3308,49 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
+}
+
+/// (rx580) Upstream ScreenProbes ray/trace/temporal/filter passes skipped only
+/// when `VICTORY_GI_STANDIN_SKIP=1`. Counter-clear passes stay active so
+/// indirect-arg buffers remain initialized.
+const GI_SKIP_UPSTREAM_SHADERS: [&str; 10] = [
+    "39f0e9aeb156a61c", // CS_ScreenProbes_ActivateRays
+    "cb6adcc6da2613ff", // CS_ScreenProbes_EvaluateRayRequests_RayBinning
+    "66d8f8f6a74feddb", // CS_ScreenProbes_GenerateRayBins
+    "f22a76fcb967ee59", // CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "ffdb43445541c981", // CS_ScreenProbes_GenerateShaderBins
+    "b48d48f8304e5bd3", // CS_ScreenProbe_RayMiss
+    "6bb493a39685ddcc", // CS_ScreenProbes_Inject
+    "34fb51b8a0312e82", // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics
+    "8cb27ccf2d50c606", // CS_ScreenProbes_RadianceSpatialFilter
+    "17e736204a05a105", // CS_ScreenProbes_PrefilterRadianceMips
+];
+
+fn is_gi_skip_upstream(p: &HostPipeline) -> bool {
+    p.compute
+        && p.stages
+            .first()
+            .is_some_and(|s| GI_SKIP_UPSTREAM_SHADERS.contains(&s.shader.hash.as_str()))
+}
+
+fn gi_standin_skip() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        // In diagnostics builds, check the env var directly.
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SKIP.get_or_init(|| {
+            std::env::var("VICTORY_GI_STANDIN_SKIP")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SKIP.get_or_init(|| {
+            std::env::var("VICTORY_GI_STANDIN_SKIP")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        })
+    }
 }
 
 #[cfg(test)]
