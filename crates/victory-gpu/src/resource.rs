@@ -230,13 +230,9 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
-        // Material depth: the title's tiled lighting compares depth EQUAL
-        // against `u * 0x37800080` (a float bit pattern). On AMD the 24-bit
-        // unorm host copy only matched 1 in 4096 material indices, so the
-        // lit image stayed black (Gremory 98c654b). Host as 32-bit float.
-        118 => 20,
-        119 => 21,
-        120 => 22,
+        118 => 45,
+        119 => 46,
+        120 => 47,
         other => other,
     }
 }

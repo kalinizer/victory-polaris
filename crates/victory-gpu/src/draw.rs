@@ -3907,11 +3907,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             let [depth_bits, stencil] =
                 unsafe { (data.add((y * 64 + x) * 8) as *const [u32; 2]).read() };
             let got = f32::from_bits(depth_bits);
-            // Float material depth: the host stores `u * 0x37800080` as
-            // float bits (Gremory 98c654b).
-            assert_eq!(
-                got.to_bits(),
-                k * 0x37800080,
+            assert!(
+                (got - k as f32 / 65535.0).abs() < 1e-7,
                 "depth at {x},{y}: {got}"
             );
             assert_eq!(stencil, ((x ^ y) & 0xff) as u32, "stencil at {x},{y}");
@@ -3927,7 +3924,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         .read(),
                 )
             };
-            assert_eq!(word, k * 0x37800080, "float depth at {x},{y}");
+            assert_eq!(word & 0xff_ffff, d24(k), "24-bit depth at {x},{y}");
             assert_eq!(u32::from(byte), ((x ^ y) & 0xff) as u32);
         }
         // Rendered as depth (a clear of both planes), then used through
@@ -3935,7 +3932,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         list.reset();
         crate::list::ensure_state(&list, depth, 0x10);
         let dsv = D3D12_DEPTH_STENCIL_VIEW_DESC {
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT,
             ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
             ..Default::default()
         };
