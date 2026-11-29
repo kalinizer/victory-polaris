@@ -203,9 +203,8 @@ pub fn adaptive_key() -> Option<u8> {
         return None;
     }
     // The sequence proven to get through this title's intro: Y held from
-    // 10 s to 240 s, then Enter every 30 s. Gated by the observed stage so a
-    // run that reaches gameplay early stops immediately instead of pressing
-    // keys in the world.
+    // 10 s to 240 s, then Enter every 30 s. Each key is held ~200 ms so the
+    // title actually samples it (the 8 ms input poll can miss a 1-frame tap).
     let (key, period) = if (10..=240).contains(&t) {
         (b'Y', 30u64)
     } else {
@@ -213,10 +212,21 @@ pub fn adaptive_key() -> Option<u8> {
     };
     let now = Instant::now();
     let mut held = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(at, k)| *k == key && now.duration_since(*at) < std::time::Duration::from_secs(2));
-    if held.last().is_some_and(|(at, _)| now.duration_since(*at) < std::time::Duration::from_secs(period)) {
+    // While inside the 200 ms hold, return the same key every poll.
+    if let Some((at, k)) = held.last()
+        && *k == key
+        && now.duration_since(*at) < std::time::Duration::from_millis(200)
+    {
+        return Some(key);
+    }
+    // Otherwise wait `period` between key presses (any key resets it).
+    if held
+        .last()
+        .is_some_and(|(at, _)| now.duration_since(*at) < std::time::Duration::from_secs(period))
+    {
         return None;
     }
+    held.clear();
     held.push((now, key));
     tracing::info!(t_sec = t, key, stage = ?stage, "autoplay key");
     Some(key)
