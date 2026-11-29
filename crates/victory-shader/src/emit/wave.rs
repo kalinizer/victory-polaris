@@ -490,29 +490,22 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     })
                     .collect()
             }
-            (n @ ("v_permlane16_b32" | "v_permlanex16_b32"), Some(a)) => {
-                // Lane i of a row picks nibble i of {src2, src1}: from its
-                // own row (permlane16) or the other row of its half of 32
-                // lanes (permlanex16). Only with every lane active (VI-BR-PORT
-                // f468457) — a wave reduction reading a row total with
-                // v_permlane16 left the value unknown and was refused.
+            ("v_permlanex16_b32", Some(a)) => {
+                // Lanes of each row read the other row of their half; lane
+                // i's pick is nibble i of {src2, src1}.
                 let sel = |k: usize| match v.src.get(k) {
                     Some(&Operand::Const(c)) => crate::resource::inline(c),
                     Some(&Operand::Literal(x)) => Some(x),
                     _ => None,
                 };
                 match (sel(1), sel(2)) {
-                    (Some(s1), Some(s2)) if exec == all => {
+                    (Some(s1), Some(s2)) => {
                         let s = u64::from(s1) | u64::from(s2) << 32;
                         (0..wave)
                             .map(|l| {
-                                let row = if n == "v_permlane16_b32" {
-                                    l & !15
-                                } else {
-                                    (l & !31) | ((l & 16) ^ 16)
-                                };
+                                let other = (l & !31) | ((l & 16) ^ 16);
                                 let pick = (s >> (4 * (l & 15)) & 15) as u32;
-                                a[(row | pick) as usize]
+                                a[(other | pick) as usize]
                             })
                             .collect()
                     }
