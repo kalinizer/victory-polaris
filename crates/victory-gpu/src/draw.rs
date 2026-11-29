@@ -3900,15 +3900,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         list.close();
         host.execute(&[&list]);
-        let d24 = |u: u32| u * 256 + (u * 255 + 32767) / 65535;
         for (x, y) in [(0usize, 0usize), (5, 0), (63, 2), (17, 40), (63, 63)] {
             let k = (1 + x + 64 * y) as u32;
             // SAFETY: inside the mapped buffers.
             let [depth_bits, stencil] =
                 unsafe { (data.add((y * 64 + x) * 8) as *const [u32; 2]).read() };
             let got = f32::from_bits(depth_bits);
-            assert!(
-                (got - k as f32 / 65535.0).abs() < 1e-7,
+            assert_eq!(
+                got.to_bits(),
+                k * 0x37800080,
                 "depth at {x},{y}: {got}"
             );
             assert_eq!(stencil, ((x ^ y) & 0xff) as u32, "stencil at {x},{y}");
@@ -3924,7 +3924,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         .read(),
                 )
             };
-            assert_eq!(word & 0xff_ffff, d24(k), "24-bit depth at {x},{y}");
+            assert_eq!(word, k * 0x37800080, "float depth at {x},{y}");
             assert_eq!(u32::from(byte), ((x ^ y) & 0xff) as u32);
         }
         // Rendered as depth (a clear of both planes), then used through
@@ -3932,7 +3932,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         list.reset();
         crate::list::ensure_state(&list, depth, 0x10);
         let dsv = D3D12_DEPTH_STENCIL_VIEW_DESC {
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D24_UNORM_S8_UINT,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
             ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
             ..Default::default()
         };
@@ -3993,7 +3993,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         .read(),
                 )
             };
-            assert_eq!(half, 32768, "16-bit depth at {x},{y}");
+            assert_eq!(half, 1, "16-bit depth at {x},{y}");
             assert_eq!(byte, 0x11, "stencil at {x},{y}");
         }
     }
