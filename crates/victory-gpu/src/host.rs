@@ -252,7 +252,10 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// match by pointer or by name.
 fn fail_after(what: std::fmt::Arguments, runs: &[&HostList]) -> ! {
     #[cfg(feature = "diagnostics")]
-    flush_on_device_loss("host failure");
+    {
+        flush_on_device_loss("host failure");
+        crate::observe::device_removed();
+    }
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -3795,6 +3798,15 @@ impl Meter {
         let indirect = crate::list::take_indirect() as f64 / frames;
         let root_views = crate::draw::take_root_view_slots() as f64 / frames;
         let root_constants = crate::draw::take_root_constant_dword4() as f64 / frames;
+        // The opt-in in-game observer samples the same counters once a second.
+        #[cfg(feature = "diagnostics")]
+        crate::observe::sample(
+            fps,
+            draws,
+            dropped,
+            root_views,
+            crate::shadow::null_view_count(),
+        );
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();

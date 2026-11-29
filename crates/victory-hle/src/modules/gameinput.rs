@@ -1208,7 +1208,7 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
+            let mut down = scripted_with_autoplay();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
             if focused() {
@@ -1228,7 +1228,7 @@ mod host {
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
             {
-                scripted().into_iter().map(key_state).collect()
+                scripted_with_autoplay().into_iter().map(key_state).collect()
             }
             #[cfg(not(feature = "diagnostics"))]
             {
@@ -1283,6 +1283,20 @@ mod host {
             .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
             .map(|&(_, vk)| vk)
             .collect()
+    }
+
+    /// Static `VICTORY_KEYS` plus, when `VICTORY_AUTOPLAY=1`, an adaptive key
+    /// chosen from the in-game observer's stage. Everything is diagnostics-only
+    /// and default-off: with neither switch set this is exactly `scripted()`.
+    #[cfg(feature = "diagnostics")]
+    fn scripted_with_autoplay() -> Vec<u8> {
+        let mut keys = scripted();
+        if victory_gpu::observe::autoplay() {
+            if let Some(vk) = victory_gpu::observe::adaptive_key() {
+                keys.push(vk);
+            }
+        }
+        keys
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

@@ -638,19 +638,21 @@ mod tests {
     /// so no entry written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
-        let k = key("0123456789abcdef", b"encoding", 1 << 20, true);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, true));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, true));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, false));
+        let k = key("0123456789abcdef", b"encoding", 1 << 20, true, true);
+        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, true, true));
+        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, true, true));
+        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, true, true));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, true, true));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, false, true));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 20, true, false));
         assert_eq!(
             *build(),
             key(
                 victory_shader::SOURCE_HASH,
                 ENCODING,
                 victory_shader::emit::loop_limit(),
-                victory_shader::emit::join_fix_enabled()
+                victory_shader::emit::join_fix_enabled(),
+                victory_shader::resource::guarded_descriptors()
             )
         );
         // The encoding part is this file as built.

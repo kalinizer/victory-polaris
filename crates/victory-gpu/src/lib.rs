@@ -43,6 +43,8 @@ pub mod list;
 mod memory;
 #[cfg(windows)]
 mod mesh_emu;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod observe;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

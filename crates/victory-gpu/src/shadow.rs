@@ -225,6 +225,12 @@ fn note_cause(cause: NullCause) {
 }
 
 /// The refusal reason for a null view about to be bound, then clear it.
+/// Null views counted since the last `log_views` line, without resetting.
+/// The observer samples this once a second for its pressure signal.
+pub(crate) fn null_view_count() -> u64 {
+    NULL_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn take_null_cause() -> NullCause {
     NULL_CAUSE.with(|c| c.replace(NullCause::Other))
 }

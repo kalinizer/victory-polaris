@@ -258,6 +258,9 @@ pub fn run(
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     echo_config();
+    // The opt-in in-game observer (diagnostics builds only).
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::observe::init();
     if execute {
         check_cpu_features()?;
     }
