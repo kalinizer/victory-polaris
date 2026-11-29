@@ -3961,11 +3961,10 @@ void main(uint3 id : SV_DispatchThreadID) {
             let [depth_bits, stencil] =
                 unsafe { (data.add((y * 64 + x) * 8) as *const [u32; 2]).read() };
             let got = f32::from_bits(depth_bits);
-            assert_eq!(
-                got.to_bits(),
-                k * 0x37800080,
-                "depth at {x},{y}: {got}"
-            );
+            // Material depth is stored as the float k/65535 (0x37800080 is
+            // the bit pattern of 1/65535).
+            let want = (k as f32 * f32::from_bits(0x3780_0080)).to_bits();
+            assert_eq!(got.to_bits(), want, "depth at {x},{y}: {got}");
             assert_eq!(stencil, ((x ^ y) & 0xff) as u32, "stencil at {x},{y}");
             // SAFETY: inside the mapped buffer, by the footprints.
             let (word, byte) = unsafe {
@@ -3979,7 +3978,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                         .read(),
                 )
             };
-            assert_eq!(word, k * 0x37800080, "float depth at {x},{y}");
+            let want = (k as f32 * f32::from_bits(0x3780_0080)).to_bits();
+            assert_eq!(word, want, "float depth at {x},{y}");
             assert_eq!(u32::from(byte), ((x ^ y) & 0xff) as u32);
         }
         // Rendered as depth (a clear of both planes), then used through
@@ -4048,7 +4048,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         .read(),
                 )
             };
-            assert_eq!(half, 1, "16-bit depth at {x},{y}");
+            assert_eq!(half, 32768, "16-bit depth at {x},{y}");
             assert_eq!(byte, 0x11, "stencil at {x},{y}");
         }
     }

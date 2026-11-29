@@ -461,11 +461,13 @@ const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), UAV(u0)"
 cbuffer C : register(b0) { uint width; uint height; uint pitch16; uint at16; uint pitch32; uint at32; uint toDepth; uint unused; };
 RWByteAddressBuffer buf : register(u0);
-// The title's depth test compares against `u * 0x37800080` (a float bit
-// pattern); on a 24-bit unorm host only 1 in 4096 material indices matched.
-// Host as float so the comparison is exact (Gremory 98c654b).
-uint to_host(uint u) { return u * 0x37800080u; }
-uint to_title(uint bits) { return min(bits / 0x37800080u, 65535u); }
+// The title stores a 16-bit material index `u` as the float `u / 65535`
+// (`asfloat(0x37800080)` is 1/65535), then tests depth EQUAL against it. On a
+// 24-bit unorm host only 1 in 4096 indices matched (Gremory 98c654b), so host
+// as float and convert with a float multiply / round-trip — NOT an integer
+// multiply of the bit pattern, which wraps for u >= 5.
+uint to_host(uint u) { return asuint((float)u * asfloat(0x37800080)); }
+uint to_title(uint bits) { return (uint)(saturate(asfloat(bits)) * 65535.0 + 0.5); }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
