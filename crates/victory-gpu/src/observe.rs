@@ -196,20 +196,28 @@ pub fn adaptive_key() -> Option<u8> {
     if !autoplay() || REMOVED.load(Ordering::Relaxed) {
         return None;
     }
-    let now = Instant::now();
-    let mut held = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(at, _)| now.duration_since(*at) < std::time::Duration::from_secs(3));
-
+    let t = START.get_or_init(Instant::now).elapsed().as_secs();
     let stage = stage();
-    let period = match stage {
-        Stage::Splash | Stage::Unknown => std::time::Duration::from_secs(2),
-        Stage::Gameplay | Stage::Ended => return None,
-    };
-    if held.last().is_some_and(|(at, _)| now.duration_since(*at) < period) {
+    // Stop driving keys once the 3D world is up, or on failure.
+    if matches!(stage, Stage::Gameplay | Stage::Ended) {
         return None;
     }
-    // A then B then Enter, cycling, to get past splash and menus.
-    let key = [b'A', b'B', 0x0D][(held.len()) % 3];
+    // The sequence proven to get through this title's intro: Y held from
+    // 10 s to 240 s, then Enter every 30 s. Gated by the observed stage so a
+    // run that reaches gameplay early stops immediately instead of pressing
+    // keys in the world.
+    let (key, period) = if (10..=240).contains(&t) {
+        (b'Y', 30u64)
+    } else {
+        (0x0Du8, 30u64) // Enter
+    };
+    let now = Instant::now();
+    let mut held = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(at, k)| *k == key && now.duration_since(*at) < std::time::Duration::from_secs(2));
+    if held.last().is_some_and(|(at, _)| now.duration_since(*at) < std::time::Duration::from_secs(period)) {
+        return None;
+    }
     held.push((now, key));
+    tracing::info!(t_sec = t, key, stage = ?stage, "autoplay key");
     Some(key)
 }
