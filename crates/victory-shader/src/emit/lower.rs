@@ -11133,10 +11133,10 @@ impl<'a> Lower<'a> {
         while let Some((v, b, i)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;
-            let args = st
-                .phi_masks
-                .get(&phi.value)
-                .ok_or_else(|| unsupported(offset, UNTRACKED))?;
+            // A join the structure pass left untracked has no recorded edge
+            // masks; the edges still carry their own lane booleans, or a
+            // mask's number where the wave takes one edge (see below).
+            let args = st.phi_masks.get(&phi.value);
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
@@ -11146,11 +11146,18 @@ impl<'a> Lower<'a> {
                 // BVH walks pop masks from memory): with console lanes the
                 // lane's own bit of the number, as `Atom::Opaque` does.
                 let number = self.console_lanes && !self.x.native.wave64 && self.uniform_join(b);
-                let x = match (st.masks.get(&arg), self.vals.get(&arg)) {
-                    (None, Some(&Val::I32(word))) if number && st.highs.get(&arg).is_none() => {
+                let x = match (args, st.masks.get(&arg), self.vals.get(&arg)) {
+                    // A data word on an edge of a uniform join holds the
+                    // mask's number there; keep this ahead of mask lookups.
+                    (_, None, Some(&Val::I32(word))) if number && st.highs.get(&arg).is_none() => {
                         self.lane_bit(qb, word, None)
                     }
-                    _ => self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?,
+                    // Recorded joins keep the structure pass's resolved mask.
+                    (Some(a), _, _) => self.boolean(a[n], qb).map_err(|w| unsupported(offset, w))?,
+                    // An untracked join still knows the mask each edge brings.
+                    (None, Some(&m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                    // Do not guess a mask from an untracked value.
+                    (None, _, _) => return Err(unsupported(offset, UNTRACKED)),
                 };
                 incoming.push((x, qb));
             }
@@ -11825,6 +11832,58 @@ mod tests {
         words[6] = 0xBF80_0000; // s_nop 0
         words[7] = 0xBF85_FFFB; // s_cbranch_scc1 header
         lowers(&words, 1 << 7).expect("a uniform loop's mask join");
+    }
+
+    #[test]
+    fn an_untracked_mask_join_takes_its_edge_mask() {
+        // s8's join is read as a mask (`v_cndmask_b32`); its back edge brings
+        // the s6 join, which is otherwise only read as data. Resolving s8's
+        // incoming masks creates s6's join late, so s6 has no `phi_masks`
+        // entry and must be rebuilt from its edges instead of refused.
+        let uniform = [
+            0x7D88_0098, // v_cmp_gt_u32 vcc_lo, 24, v0
+            0x8706_7E6A, // s_and_b32 s6, vcc_lo, exec_lo
+            0x8708_7E6A, // s_and_b32 s8, vcc_lo, exec_lo
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x9006_8406, // header: s_lshr_b32 s6, s6, 4 (mask becomes data)
+            0xBE88_0306, // s_mov_b32 s8, s6 (mask becomes the s6 join)
+            0xD501_0004,
+            0x0021_0280, // v_cndmask_b32 v4, 0, 1, s8
+            0xD834_0000,
+            0x0000_0400, // ds_write_b32 v0, v4
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0xBF0A_8207, // s_cmp_lt_u32 s7, 2
+            0xBF85_FFF7, // s_cbranch_scc1 header
+            0xBF07_8006, // s_cmp_lg_u32 s6, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBE84_0380, // s_mov_b32 s4, 0
+            S_ENDPGM,
+        ];
+        lowers(&uniform, 1 << 15).expect("a uniform join with an untracked mask");
+
+        // Leaving the loop per lane: the back edge is not the wave's edge,
+        // so the data word there is not the console's mask number.
+        let per_lane = [
+            0x7D88_0098, // v_cmp_gt_u32 vcc_lo, 24, v0
+            0x8706_7E6A, // s_and_b32 s6, vcc_lo, exec_lo
+            0x8708_7E6A, // s_and_b32 s8, vcc_lo, exec_lo
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0x9006_8406, // header: s_lshr_b32 s6, s6, 4
+            0xBE88_0306, // s_mov_b32 s8, s6
+            0xD501_0004,
+            0x0021_0280, // v_cndmask_b32 v4, 0, 1, s8
+            0xD834_0000,
+            0x0000_0400, // ds_write_b32 v0, v4
+            0x8007_8107, // s_add_u32 s7, s7, 1
+            0x7D88_0007, // v_cmp_gt_u32 vcc_lo, s7, v0
+            0x8A7E_6A7E, // s_andn2_b32 exec_lo, exec_lo, vcc_lo
+            0xBF89_FFF6, // s_cbranch_execnz header
+            0xBF07_8006, // s_cmp_lg_u32 s6, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0xBE84_0380, // s_mov_b32 s4, 0
+            S_ENDPGM,
+        ];
+        assert!(lowers(&per_lane, 1 << 15).is_err(), "a per-lane join translated");
     }
 
     #[test]
