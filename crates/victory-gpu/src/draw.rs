@@ -367,6 +367,11 @@ struct SinkPool {
     arena: Option<(ID3D12Resource, *mut u8)>,
     sinks: Vec<Sink>,
     frame: u64,
+    /// A small zeroed *writable* buffer used when the arena is spent. A true
+    /// null UAV descriptor faults the GPU when a shader writes through it
+    /// (`0x80004005` device removal after a submission); this gives writes a
+    /// safe place to land and reads zeros. Kept for the process lifetime.
+    null_sink: Option<(ID3D12Resource, *mut u8)>,
 }
 
 // SAFETY: the arena's mapped pointer is written only by submitting threads
@@ -416,6 +421,7 @@ static SINKS: std::sync::Mutex<SinkPool> = std::sync::Mutex::new(SinkPool {
     arena: None,
     sinks: Vec::new(),
     frame: u64::MAX,
+    null_sink: None,
 });
 static SINKS_CREATED: AtomicU64 = AtomicU64::new(0);
 static SINKS_REUSED: AtomicU64 = AtomicU64::new(0);
@@ -436,6 +442,24 @@ fn sink_pool(frame: u64) -> std::sync::MutexGuard<'static, SinkPool> {
         SINKS_NULLED.store(0, Ordering::Relaxed);
     }
     pool
+}
+
+/// A zeroed writable buffer to bind when the sink pool is spent. A null UAV
+/// descriptor faults the GPU on write; this stays alive for the process and
+/// absorbs writes while reads get zeros. Never copied back to title memory.
+fn null_sink_view() -> Option<(ID3D12Resource, *mut u8)> {
+    let mut pool = SINKS.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.null_sink.is_none() {
+        let size = SINK_SLOT.min(sink_cap_bytes().max(4096));
+        let made = crate::host::host().and_then(|h| h.shared_buffer(size));
+        if let Some((buffer, data)) = made {
+            // SAFETY: `data` is a fresh mapped buffer of `size` bytes.
+            unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+            crate::host::name(&buffer, || format!("null root-view sink {size} bytes"));
+            pool.null_sink = Some((buffer, data));
+        }
+    }
+    pool.null_sink.as_ref().map(|(b, d)| (b.clone(), *d))
 }
 
 /// Counts a null-view fallback, warning once per power of two rather than
@@ -1560,8 +1584,17 @@ impl State {
                         once!(slot, address, "a root view has no copy: using a pooled sink view");
                     }
                     None => {
-                        host.raw_view_at(index, None, 0, 0, uav);
-                        once!(slot, address, "a root view has no copy: using a null raw view");
+                        // Bind a real zeroed writable buffer, not a null
+                        // descriptor: a shader writing through a null UAV
+                        // faults the device (0x80004005). Keep the buffer on
+                        // the list so it lives through the submission.
+                        if let Some((buffer, _)) = null_sink_view() {
+                            list.keep(&buffer);
+                            host.raw_view_at(index, Some(&buffer), 0, SINK_SLOT, uav);
+                        } else {
+                            host.raw_view_at(index, None, 0, 0, uav);
+                        }
+                        null_sink(crate::frame::current(), address, bytes, crate::shadow::NullCause::Other);
                     }
                 }
             }
