@@ -360,6 +360,7 @@ Switches below are off when unset or `0`, unless the row says otherwise.
 | `VICTORY_AMBIENT_SETTLE=<ms>[,<jump>[,<fresh s>]]` | slow mean's settling (default `250,3`; `0` disables clock-based settling) |
 | `VICTORY_AMBIENT_AIR=<multiple>` | cap what the air scatters by a multiple of the light around (off by default) |
 | `VICTORY_AMBIENT_FLOOR=<level>` | bounced-light floor under the estimated diffuse light: a room lit mostly by bounced light (the prologue's cell, lit from one window) gets almost none of the direct-only estimate and stays black; the floor keeps it at least this bright (units of `constant:<level>`; off by default) |
+| `VICTORY_GI_STANDIN_SKIP=1` | skip upstream ScreenProbes ray/trace/temporal/filter passes on Polaris (no ray tracing); counter-clear passes stay active so indirect-arg buffers remain initialized |
 | `VICTORY_LIGHT_FORMAT_FLOAT=1` | host the packed light image as RGBA16F instead of packed R9G9B9E5 in R32_UINT. The effective format is one cached decision shared by resource creation, views, clears, copies and the Resolve gate; default off keeps the title's formats byte for byte |
 | `VICTORY_FALLBACK_HEAPS=1` | bind one-slot shader-visible host view/sampler heaps where a list sets none, for directly-indexed root signatures (a UI draw that sets no heaps otherwise samples null descriptors and shows a flat gradient) |
 | `VICTORY_PRESENT_ALL_RESOURCES=1` | show every resource listed by a PresentX plane, not just the first (planes here have `count=1`, so this changes nothing on this title — kept as a diagnostic) |
