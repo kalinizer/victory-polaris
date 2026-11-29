@@ -267,11 +267,21 @@ static QUEUES: (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar) =
     (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new());
 
 /// Hands `p` to the workers (half the logical processors, 2 to 8), started
-/// on first use.
+/// on first use. `VICTORY_PIPELINE_WORKERS=<n>` caps the count (1 to 8;
+/// unset: as above). AMD's DXC compiler can fault when many pipelines compile
+/// at once — a diagnostics switch to lower the concurrency.
 fn queue(p: Arc<Pending>, now: bool) {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     let workers = *WORKERS.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let default = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let n = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(default);
+        if n != default {
+            tracing::warn!(workers = n, default, "VICTORY_PIPELINE_WORKERS caps pipeline compilation");
+        }
         (0..n)
             .filter(|i| {
                 let spawned = std::thread::Builder::new()
