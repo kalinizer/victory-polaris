@@ -123,6 +123,17 @@ fn set() -> Set {
     })
 }
 
+/// The most indirect light a pixel may receive from the stand-in, as a
+/// multiple of the light around (`VICTORY_AMBIENT_MOST=<multiple>`; unset:
+/// 4.0, the fork's tuned cap).
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(4.0)
+    })
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -549,7 +560,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
     words[11] = 0; // light probe off in this tree
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();

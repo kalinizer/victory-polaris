@@ -1,4 +1,4 @@
-//! Host pipelines for title pipelines (decision 0007, step 3): the
+﻿//! Host pipelines for title pipelines (decision 0007, step 3): the
 //! title's graphics state with the translated shaders, under a root
 //! signature of our own that the translated shaders' bindings define
 //! (`victory_shader::emit`): per stage one block of root constants for the
@@ -556,6 +556,22 @@ fn dump_pso_dxil(kind: &str, shaders: &[Arc<Shader>], code: &[u8], root: &[u8]) 
 
 /// Default-off, log-only shader diagnostics. Nothing in here changes
 /// translation, PSO creation or the shader-cache key.
+    /// Whether `format` is an integer format (no blending allowed on it).
+pub(crate) fn integer_format(format: u32) -> bool {
+    matches!(
+        format,
+        3 | 4 | 12 | 13 | 17 | 18 | 30 | 31 | 36 | 37 | 42 | 43 | 50 | 51 | 57 | 58 | 62 | 63 | 70 | 71 | 72 | 73 | 74 | 75 | 76 | 77 | 78 | 79 | 80 | 81 | 82 | 83 | 84
+    )
+}
+
+/// Blend desc with blending disabled for integer render targets.
+pub(crate) fn host_blend(g: &GraphicsState) -> D3D12_BLEND_DESC {
+    if integer_format(g.targets.RTFormats[0].0 as u32) {
+        D3D12_BLEND_DESC::default()
+    } else {
+        g.blend
+    }
+}
 pub(crate) mod shader_diag {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -568,7 +584,8 @@ pub(crate) mod shader_diag {
 
     /// Gate for the one-line barycentric/refusal verdict (default off).
     static ON: OnceLock<bool> = OnceLock::new();
-    pub(crate) fn on() -> bool {
+
+pub(crate) fn on() -> bool {
         *ON.get_or_init(|| switch::on("VICTORY_SHADER_DIAG"))
     }
 
@@ -1026,7 +1043,7 @@ impl HostPipeline {
                 },
                 BytecodeLength: gs.len(),
             },
-            BlendState: g.blend,
+            BlendState: crate::pipeline::host::host_blend(g),
             SampleMask: g.sample_mask,
             RasterizerState: host_rasterizer(&host.device, g),
             DepthStencilState: g.depth,
@@ -1273,7 +1290,7 @@ fn emulated_mesh_pipeline(
             BytecodeLength: unpack_vs.len(),
         },
         PS: ps_code,
-        BlendState: g.blend,
+        BlendState: crate::pipeline::host::host_blend(g),
         SampleMask: g.sample_mask,
         RasterizerState: host_rasterizer(&host.device, g),
         DepthStencilState: g.depth,
@@ -1396,7 +1413,7 @@ fn mesh_pipeline(
         ),
         ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, crate::pipeline::host::host_blend(g)),
         mask: Sub(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
             g.sample_mask,

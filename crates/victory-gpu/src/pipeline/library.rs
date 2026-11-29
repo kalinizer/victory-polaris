@@ -609,7 +609,14 @@ mod tests {
                 // SAFETY: a buffer of the size asked for; nothing is stored
                 // meanwhile.
                 unsafe {
-                    let mut blob = vec![0; self.2.GetSerializedSize()];
+                    let size = self.2.GetSerializedSize();
+                    // Fallible: a large serialized library must not abort the
+                    // process (Gremory 321a4bc).
+                    let mut blob = Vec::new();
+                    if blob.try_reserve_exact(size).is_err() {
+                        return Vec::new();
+                    }
+                    blob.resize(size, 0);
                     self.2.Serialize(&mut blob).unwrap();
                     blob
                 }

@@ -1236,6 +1236,13 @@ fn fits(texture: &ID3D12Resource, castable: &[u32], mut format: Option<&mut DXGI
         once!(view, own, "an unordered view in a format the host cannot store");
         return false;
     }
+    // Also reject typed UAVs in the texture's own format when the host
+    // cannot store to it (ea488a9): leaving the slot null is better than
+    // removing the device.
+    if unordered && view == 0 && !typed_store(own) {
+        once!(own, "an unordered view in a format the host cannot store");
+        return false;
+    }
     if let Some(format) = format
         && !typeless
         && !cast
