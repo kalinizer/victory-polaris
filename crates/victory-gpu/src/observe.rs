@@ -202,14 +202,18 @@ pub fn adaptive_key() -> Option<u8> {
     if matches!(stage, Stage::Gameplay | Stage::Ended) {
         return None;
     }
-    // The sequence proven to get through this title's intro: Y held from
-    // 10 s to 240 s, then Enter every 30 s. Each key is held ~200 ms so the
-    // title actually samples it (the 8 ms input poll can miss a 1-frame tap).
-    let (key, period) = if (10..=240).contains(&t) {
-        (b'Y', 30u64)
+    // The exact sequence proven to get through this title's intro (from
+    // run-loop-var.ps1): Y at these seconds, then Enter every 30 s, each held
+    // ~200 ms so the 8 ms input poll cannot miss it.
+    const Y_SECONDS: &[u64] = &[10,20,30,40,50,60,70,80,100,110,130,150,160,180,210,220,240];
+    let key: Option<u8> = if Y_SECONDS.contains(&t) {
+        Some(b'Y')
+    } else if t >= 270 && t % 30 == 0 {
+        Some(0x0Du8) // Enter
     } else {
-        (0x0Du8, 30u64) // Enter
+        None
     };
+    let Some(key) = key else { return None };
     let now = Instant::now();
     let mut held = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     // While inside the 200 ms hold, return the same key every poll.
@@ -219,11 +223,8 @@ pub fn adaptive_key() -> Option<u8> {
     {
         return Some(key);
     }
-    // Otherwise wait `period` between key presses (any key resets it).
-    if held
-        .last()
-        .is_some_and(|(at, _)| now.duration_since(*at) < std::time::Duration::from_secs(period))
-    {
+    // Only one press per key at a given second (the clock ticks once/sec).
+    if held.last().is_some_and(|(at, k)| *k == key && now.duration_since(*at) < std::time::Duration::from_secs(1)) {
         return None;
     }
     held.clear();
