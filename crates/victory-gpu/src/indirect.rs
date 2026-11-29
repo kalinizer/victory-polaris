@@ -53,7 +53,16 @@ uint clamped(uint at) {
     } else {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = args.Load3(at);
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // Console mesh records carry the count only in X; Y and Z are
+        // garbage (or zero). Treat a non-zero count as one-dimensional
+        // (MiniVI f165475645, ReTerryDavis: the old clamp multiplied the
+        // zero Y/Z and dropped whole draws, shading terrain black). An
+        // empty record stays empty.
+        if (g.x == 0) {
+            g = uint3(0, 0, 0);
+        } else {
+            g = uint3(min(g.x, 65535u), 1u, 1u);
+        }
         cost = g.x * g.y * g.z * 128;
         args.Store3(at, g);
     }
