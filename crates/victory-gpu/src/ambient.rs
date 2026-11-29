@@ -144,6 +144,22 @@ fn air() -> f32 {
     })
 }
 
+/// A floor under the estimated diffuse light (`VICTORY_AMBIENT_FLOOR=<level>`,
+/// the units of `constant:<level>`; unset or 0: no floor). A room lit mostly
+/// by bounced light (the prologue's cell, lit from one window) gets almost
+/// none of the direct-only estimate and stays black; the floor keeps it at
+/// least this bright, shaded in creases as the constant stand-in is.
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Settle {
     ms: f32,
@@ -220,7 +236,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; uint probe;
+    float follow; float most; float air; float fill;
     float jump; float fresh; float dt;
 };
 Texture2D<float> depth : register(t0);
@@ -405,6 +421,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // Bounced-light floor: a room lit mostly by bounced light gets almost
+    // none of the direct-only estimate; keep it at least this bright.
+    if (fill > 0.0) found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
     // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
@@ -562,7 +581,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = follow(role).to_bits();
     words[9] = most().to_bits();
     words[10] = air().to_bits();
-    words[11] = 0; // light probe off in this tree
+    words[11] = floor().to_bits(); // bounced-light floor (VICTORY_AMBIENT_FLOOR)
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
