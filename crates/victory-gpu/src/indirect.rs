@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
-use crate::host::{HostList, host, transition};
+use crate::host::{BUFFER_READ, BUFFER_WRITE, HostList, host};
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
@@ -215,39 +215,48 @@ pub(crate) fn clamp_only(
 
 /// Records, in `list`, the clamp of `records` records of `kind` (PC
 /// argument numbering) `stride` bytes apart at host address `gpu` in
-/// `buffer`, and leaves the buffer ready to be read as arguments. Replaces
-/// the list's compute root signature and pipeline (callers bind theirs
-/// after). False if the clamp is not available.
+/// `buffer`, asking the list's buffer tracker for the write state the clamp
+/// needs. Replaces the list's compute root signature and pipeline (callers
+/// bind theirs after). False if the clamp is not available.
 pub(crate) fn bound(
     list: &HostList,
     buffer: &ID3D12Resource,
     gpu: u64,
     (kind, stride, records): (u32, u32, u32),
 ) -> bool {
-    if !clamp_only(list, gpu, (kind, stride, records)) {
-        return false;
-    }
-    // SAFETY: an open list and live buffer.
-    unsafe {
-        list.list.ResourceBarrier(&[transition(
-            buffer,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        )]);
-    }
-    true
+    list.begin_command();
+    // The clamp's writes need unordered access; the prelude moves the copy
+    // there and the list's own uses take it from that recorded state.
+    list.buffer_state(buffer, BUFFER_WRITE);
+    clamp_only(list, gpu, (kind, stride, records))
 }
 
-/// After the execution: the buffer back to unordered access, where the
-/// title's passes keep using it.
-pub(crate) fn done(list: &HostList, buffer: &ID3D12Resource) {
-    // SAFETY: an open list and a live buffer.
+/// Runs `max` records of `signature` from `args` (a host copy of title
+/// memory) at `offset`, with their count at `counter` if there is one: both
+/// read as arguments, after whatever wrote them (the clamp, or the draw's
+/// own binding).
+pub(crate) fn execute(
+    list: &HostList,
+    signature: &ID3D12CommandSignature,
+    max: u32,
+    (args, offset): (&ID3D12Resource, u64),
+    counter: Option<(&ID3D12Resource, u64)>,
+) {
+    list.buffer_state(args, BUFFER_READ);
+    if let Some((c, _)) = counter {
+        list.buffer_state(c, BUFFER_READ);
+    }
+    // SAFETY: an open list with everything set; host copies the list keeps
+    // alive, a cached signature.
     unsafe {
-        list.list.ResourceBarrier(&[transition(
-            buffer,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )])
+        list.list.ExecuteIndirect(
+            signature,
+            max,
+            args,
+            offset,
+            counter.map(|(c, _)| c),
+            counter.map_or(0, |(_, at)| at),
+        )
     };
 }
 
@@ -300,7 +309,6 @@ mod tests {
             let gpu = buffer.GetGPUVirtualAddress();
             for _ in 0..calls {
                 assert!(super::bound(&list, &buffer, gpu, spec));
-                super::done(&list, &buffer);
             }
             list.close();
             host.execute(&[&list]);

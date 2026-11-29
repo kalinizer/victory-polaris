@@ -604,6 +604,10 @@ fn root_view(list: &HostList, address: u64, srv: bool, uav: bool) -> Option<u64>
             // A host root descriptor: no heap view, so its writes are not
             // marked.
             shadow.gpu_writes(list, address, len, false);
+            list.buffer_state(&shadow.buffer, crate::host::BUFFER_WRITE);
+        } else {
+            // After `bind`: a shader may have written the buffer before.
+            list.buffer_state(&shadow.buffer, crate::host::BUFFER_READ);
         }
         return Some(gpu);
     }
@@ -647,7 +651,14 @@ impl State {
                 once!(topology, "console topology drawn as a triangle list");
                 4
             }
-            t => t,
+            // The host defines these; anything else is console-only or
+            // undefined and must never reach a host list (it removes the
+            // device with no draw, per Project-VI 70473b0e).
+            t if matches!(t, 0..=5 | 10..=13 | 33..=64) => t,
+            _ => {
+                once!(topology, "unknown topology drawn as a triangle list");
+                4
+            }
         };
         // SAFETY: an open list.
         unsafe {
@@ -891,7 +902,6 @@ impl State {
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         let mut count = 0;
-        let mut barriers = Vec::new();
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
                 continue;
@@ -904,12 +914,8 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            if let Some(barrier) = list.move_buffer(
-                &shadow.buffer,
-                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
-            ) {
-                barriers.push(barrier);
-            }
+            // After `bind`: a shader may have written the buffer before.
+            list.buffer_state(&shadow.buffer, crate::host::BUFFER_READ);
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
@@ -918,9 +924,6 @@ impl State {
         }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
-            if !barriers.is_empty() {
-                l.ResourceBarrier(&barriers);
-            }
             if count > 0 {
                 l.IASetVertexBuffers(0, Some(&views[..count]));
             }
@@ -932,22 +935,14 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            let barrier = list.move_buffer(
-                &shadow.buffer,
-                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
-            );
+            list.buffer_state(&shadow.buffer, crate::host::BUFFER_READ);
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
-            unsafe {
-                if let Some(barrier) = barrier {
-                    l.ResourceBarrier(&[barrier]);
-                }
-                l.IASetIndexBuffer(Some(&view));
-            }
+            unsafe { l.IASetIndexBuffer(Some(&view)); }
         }
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
@@ -974,6 +969,7 @@ impl State {
     /// False if the draw or dispatch must not run: a table it reads could
     /// not be made.
     fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        list.begin_command();
         if !self.bind_pipeline(list, &p.stages, &p.root, &p.pso, &p.name, p.marks, compute) {
             return false;
         }
@@ -1373,11 +1369,15 @@ impl State {
         uav: bool,
     ) -> Option<(u32, u32)> {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            // A console shader need not touch a root view on every path.
+            // Bind the null buffer view (zeros read, writes lost) instead of
+            // dropping the whole dispatch (upstream 9428e77: ~190 lighting
+            // dispatches/frame were dropped and the lit image stayed black).
             once!(
                 slot,
-                "a shader reads a root view the title did not set: dropped"
+                "a shader reads a root view the title did not set: the null view"
             );
-            return None;
+            return Some((victory_shader::emit::NULL_BUFFER_VIEW, 0));
         };
         let reach = if uav { 1 << 20 } else { 1 << 16 };
         let shadow = crate::shadow::find_reaching(address, reach);
@@ -1389,7 +1389,14 @@ impl State {
             // The fallback view below starts at the title address, so the
             // shader's offsets from it are unchanged.
             None if root_view_fallback() => 0,
-            None => return None,
+            None => {
+                once!(
+                    slot,
+                    address = format_args!("{address:#x}"),
+                    "a root view outside title buffers: the null view"
+                );
+                return Some((victory_shader::emit::NULL_BUFFER_VIEW, 0));
+            }
         };
         if let Some(shadow) = &shadow {
             // `reach` only sizes the window to ask for; the view itself is
@@ -2683,7 +2690,6 @@ impl State {
             _ => false,
         };
         if !ran {
-            crate::indirect::done(list, &args.buffer);
             #[cfg(feature = "diagnostics")]
             match crate::pipeline::host_pipeline(self.pipeline as This) {
                 None => {
@@ -2711,22 +2717,29 @@ impl State {
                 kind == DISPATCH,
             )
         });
-        // SAFETY: an open list with everything set; the buffers are host
-        // copies the list keeps alive (refresh), the signature is cached.
-        unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &args.buffer,
-                args.offset(arguments),
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
-        // A listed frame: what the records held (after the clamp).
+        crate::indirect::execute(
+            list,
+            &signature,
+            max,
+            (&args.buffer, args.offset(arguments)),
+            counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+        );
+        // A listed frame: what the records held (after the clamp). The
+        // readback moves the arguments from INDIRECT_ARGUMENT and the count
+        // from unordered access, so bring the tracker in step with the
+        // barriers it records.
         #[cfg(feature = "diagnostics")]
         if crate::capture::dump_on() {
+            list.buffer_state(
+                &args.buffer,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 as u32,
+            );
             let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+            if let Some((c, _)) = &count
+                && c.as_raw() != args.buffer.as_raw()
+            {
+                list.buffer_state(c, crate::host::BUFFER_WRITE);
+            }
             let name = crate::pipeline::shaders_of(pipeline);
             crate::capture::read_indirect(
                 list,
@@ -2736,7 +2749,6 @@ impl State {
                 name,
             );
         }
-        crate::indirect::done(list, &args.buffer);
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -2793,6 +2805,13 @@ impl State {
         args.refresh(list, arguments, len);
         if let Some((s, at)) = counter {
             s.refresh(list, at, 4);
+        }
+        // The clamp and the emulation's prep both use the title's arguments
+        // as unordered access; keep the buffer tracker in step with them.
+        list.begin_command();
+        list.buffer_state(&args.buffer, crate::host::BUFFER_WRITE);
+        if let Some((s, _)) = counter {
+            list.buffer_state(&s.buffer, crate::host::BUFFER_WRITE);
         }
         if !crate::indirect::clamp_only(list, args.gpu(arguments), (10, stride, max)) {
             why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -2969,6 +2988,9 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
         shadow.refresh(list, address, len);
         if u.kind == ResourceType::Uav {
             shadow.gpu_writes(list, address, len, marked);
+            list.buffer_state(&shadow.buffer, crate::host::BUFFER_WRITE);
+        } else {
+            list.buffer_state(&shadow.buffer, crate::host::BUFFER_READ);
         }
     }
     match (view, u.kind) {

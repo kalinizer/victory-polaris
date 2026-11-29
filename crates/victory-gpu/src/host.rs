@@ -528,6 +528,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn buffer_states_transition_between_writes_and_reads() {
+        let mut s = BufferStates::default();
+        // First uses: the prelude's.
+        assert_eq!(s.update(1, 'a', BUFFER_WRITE), None);
+        assert_eq!(s.update(2, 'b', BUFFER_READ), None);
+        assert_eq!(s.update(1, 'a', BUFFER_WRITE), None);
+        s.next_command();
+        assert_eq!(s.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        assert_eq!(s.update(1, 'a', BUFFER_READ), None);
+        s.next_command();
+        assert_eq!(s.update(1, 'a', BUFFER_WRITE), Some(BUFFER_READ));
+        let sorted = |mut v: Vec<(char, u32)>| {
+            v.sort_unstable();
+            v
+        };
+        let firsts = sorted(s.firsts().map(|(r, f)| (*r, f)).collect());
+        assert_eq!(firsts, [('a', BUFFER_WRITE), ('b', BUFFER_READ)]);
+        let lasts = sorted(s.lasts().map(|(r, l)| (*r, l)).collect());
+        assert_eq!(lasts, [('a', BUFFER_WRITE), ('b', BUFFER_READ)]);
+        s.clear();
+        assert_eq!(s.firsts().count(), 0);
+    }
+
+    /// One command that writes a copy and reads it: the write state wins
+    /// whichever is bound first; the next command reads again.
+    #[test]
+    fn buffer_states_keep_a_command_writing() {
+        let mut s = BufferStates::default();
+        s.next_command();
+        assert_eq!(s.update(1, 'a', BUFFER_WRITE), None);
+        assert_eq!(s.update(1, 'a', BUFFER_READ), None);
+        s.next_command();
+        assert_eq!(s.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        assert_eq!(s.update(1, 'a', BUFFER_WRITE), Some(BUFFER_READ));
+        assert_eq!(s.update(1, 'a', BUFFER_READ), None);
+        s.next_command();
+        assert_eq!(s.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        let lasts: Vec<_> = s.lasts().map(|(r, l)| (*r, l)).collect();
+        assert_eq!(lasts, [('a', BUFFER_READ)]);
+    }
+
+    // The upstream change also has a child-process test that enables the
+    // D3D12 debug layer and drives the GPU (`debug_layer_accepts_buffers_
+    // written_then_read_as_vertices`). It is intentionally omitted here:
+    // the debug layer is process-wide and the child-process harness is
+    // expensive, so only the two pure state-machine tests above are kept.
+
     /// A node of the device-removed data is a list by pointer or by name.
     /// The name is what still matches when the runtime records another
     /// object than the one we hold (the debug layer wraps ours), and a
@@ -649,10 +697,8 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
-    /// States assumed for loose host buffers (title-memory shadows) the list
-    /// uses as vertex/index buffers, by host resource pointer. These are not
-    /// host textures, so `states` cannot track them.
-    buffer_states: Mutex<std::collections::HashMap<usize, u32>>,
+    /// The states of the host copies of title memory (buffers) the list uses.
+    buffers: Mutex<BufferStates<ID3D12Resource>>,
     /// Depth textures with a writable twin the list uses (`crate::twin`),
     /// by host copy: the side its first use needs and the side it leaves
     /// newer.
@@ -700,6 +746,88 @@ type Note = (String, Option<(u64, u64)>);
 
 type States =
     std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+
+/// Every read of a host copy of title memory (vertex, index, constant and
+/// shader-resource data, indirect arguments).
+pub(crate) const BUFFER_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
+/// Shader writes to a host copy of title memory.
+pub(crate) const BUFFER_WRITE: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
+
+/// The states of the host copies of title memory (buffers) one list uses,
+/// by copy: the state it starts in and the one it is in now. A buffer is in
+/// the common state between lists: the list's prelude moves it to its first
+/// state and the list moves it back before it closes. A buffer a shader
+/// writes and a later draw reads as vertices is transitioned in between;
+/// the implicit promotion from common that it relied on allows either use
+/// in a list, not both.
+///
+/// Within one command (a draw, a dispatch, the argument clamp) the write
+/// state wins: a copy one command both writes and reads stays writable,
+/// whatever order the command's views are bound in.
+///
+/// shortcut: buffers read only through directly indexed heaps are not
+/// tracked, and a command that both writes a buffer and reads it as
+/// vertices, indices or arguments reads them in the write state.
+pub(crate) struct BufferStates<R> {
+    /// First state, current state, the command that last wrote it.
+    by_copy: std::collections::HashMap<usize, (u32, u32, Option<u64>, R)>,
+    command: u64,
+}
+
+impl<R> Default for BufferStates<R> {
+    fn default() -> Self {
+        BufferStates {
+            by_copy: std::collections::HashMap::new(),
+            command: 0,
+        }
+    }
+}
+
+impl<R> BufferStates<R> {
+    /// Uses from here on belong to the next command.
+    pub(crate) fn next_command(&mut self) {
+        self.command += 1;
+    }
+
+    /// The list uses `copy` (`resource`) in `wanted`: the state it leaves,
+    /// if a transition must be recorded now. A first use records nothing:
+    /// the prelude moves the buffer there.
+    pub(crate) fn update(&mut self, copy: usize, resource: R, wanted: u32) -> Option<u32> {
+        let command = self.command;
+        let wrote = (wanted == BUFFER_WRITE).then_some(command);
+        match self.by_copy.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((wanted, wanted, wrote, resource));
+                None
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let e = o.get_mut();
+                if wrote.is_some() {
+                    e.2 = wrote;
+                } else if e.2 == Some(command) {
+                    return None;
+                }
+                let before = std::mem::replace(&mut e.1, wanted);
+                (before != wanted).then_some(before)
+            }
+        }
+    }
+
+    /// The prelude's transitions: each buffer from common to its first state.
+    pub(crate) fn firsts(&self) -> impl Iterator<Item = (&R, u32)> {
+        self.by_copy.values().map(|(first, _, _, r)| (r, *first))
+    }
+
+    /// The list's closing transitions: each buffer from its last state back
+    /// to common.
+    pub(crate) fn lasts(&self) -> impl Iterator<Item = (&R, u32)> {
+        self.by_copy.values().map(|(_, last, _, r)| (r, *last))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.by_copy.clear();
+    }
+}
 
 /// Whether indirect-work budgets are 256-byte slots cut from shared 64 KiB
 /// buffers (`VICTORY_BUDGET_PACK`, on by default; `=0` gives each list a
@@ -854,12 +982,19 @@ fn timing() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
 }
 
-/// Names a host object for the device-removed report, which names the
-/// allocations a page fault hit (only with device-removed data on).
+/// Names a host object for the device-removed report and for debug-layer
+/// messages. Names are on by default: without them a failing barrier only
+/// reports an "Unnamed ID3D12Resource Object" and its address. Set
+/// `VICTORY_D3D12_NAME=0` to restore the old, DRED-only behaviour.
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
-    if dred_on()
-        && let Ok(object) = object.cast::<ID3D12Object>()
-    {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_D3D12_NAME").unwrap_or_default();
+        raw != "0" && !raw.eq_ignore_ascii_case("off")
+    }) {
+        return;
+    }
+    if let Ok(object) = object.cast::<ID3D12Object>() {
         // SAFETY: a plain call on a live object.
         let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
     }
@@ -1196,7 +1331,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
-                buffer_states: Mutex::default(),
+                buffers: Mutex::default(),
                 twins: Mutex::default(),
                 rebind: false.into(),
                 prelude: (prelude_allocator, prelude),
@@ -1841,6 +1976,25 @@ impl HostList {
                     .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        // The buffers it used back to common, where the next list's prelude
+        // expects them.
+        let back: Vec<D3D12_RESOURCE_BARRIER> = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lasts()
+            .map(|(b, last)| {
+                transition(
+                    b,
+                    D3D12_RESOURCE_STATES(last as i32),
+                    D3D12_RESOURCE_STATE_COMMON,
+                )
+            })
+            .collect();
+        if !back.is_empty() {
+            // SAFETY: an open list and buffers the list holds.
+            unsafe { self.list.ResourceBarrier(&back) };
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             let detail = host().and_then(|h| h.log_messages()).unwrap_or_default();
@@ -1868,6 +2022,7 @@ impl HostList {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines
             .lock()
@@ -1941,33 +2096,25 @@ impl HostList {
         }
     }
 
-    /// Barrier for a loose host buffer first used in `wanted` by this list.
-    /// A buffer created in COMMON promotes on first use, so the first use
-    /// needs no barrier; later changes of use do.
-    pub(crate) fn move_buffer(
-        &self,
-        resource: &ID3D12Resource,
-        wanted: u32,
-    ) -> Option<D3D12_RESOURCE_BARRIER> {
-        let wanted = legal_state(resource, wanted);
-        let mut states = self.buffer_states.lock().unwrap_or_else(|e| e.into_inner());
-        let key = resource.as_raw() as usize;
-        let before = match states.entry(key) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(wanted);
-                return None;
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                std::mem::replace(o.get_mut(), wanted)
-            }
-        };
-        (before != wanted).then(|| {
-            transition(
-                resource,
+    /// The uses of host copies that follow belong to a new command (draw,
+    /// dispatch): see [`BufferStates`].
+    pub(crate) fn begin_command(&self) {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).next_command();
+    }
+
+    /// Moves a host copy of title memory to `wanted` ([`BUFFER_READ`] or
+    /// [`BUFFER_WRITE`]) in this list: see [`BufferStates`].
+    pub(crate) fn buffer_state(&self, buffer: &ID3D12Resource, wanted: u32) {
+        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(before) = buffers.update(buffer.as_raw() as usize, buffer.clone(), wanted) {
+            let barrier = transition(
+                buffer,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATES(wanted as i32),
-            )
-        })
+            );
+            // SAFETY: an open list and a buffer the list holds.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
     }
 
     /// [`HostList::transition`] for a host texture of ours (a twin's
@@ -2019,7 +2166,8 @@ impl HostList {
 
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
-    /// states become those the list ends with.
+    /// states become those the list ends with. Host copies of title memory
+    /// move from common to their first state here.
     fn prelude(&self) -> Option<ID3D12CommandList> {
         // Depth textures and their twins first, from their real states and
         // back: the side each first use needs, made newer.
@@ -2027,6 +2175,7 @@ impl HostList {
         let copies = crate::twin::at_submission(twins.values());
         drop(twins);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = states
             .values()
             .filter_map(|(first, last, copy)| {
@@ -2039,13 +2188,20 @@ impl HostList {
                     )
                 })
             })
+            .chain(buffers.firsts().map(|(b, first)| {
+                transition(
+                    b,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATES(first as i32),
+                )
+            }))
             .collect();
         if barriers.is_empty() && copies.is_empty() {
             return None;
         }
         let (allocator, list) = &self.prelude;
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for); the textures and buffers are live.
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
