@@ -195,6 +195,7 @@ pub mod host;
 mod lower;
 mod mesh_emu;
 mod rect;
+mod scrub;
 pub use rect::rectangle_gs;
 #[cfg(all(test, windows))]
 mod memory_tests;
@@ -254,6 +255,19 @@ pub fn loop_limit() -> u32 {
 /// `victory-gpu`, so toggling the flag never serves a cached refusal.
 pub fn join_fix_enabled() -> bool {
     lower::join_fix_enabled()
+}
+
+/// `VICTORY_NAN_SCRUB` (on by default): image-store Inf/NaN words are zeroed
+/// ([`lower::nan_scrub`]). Part of the shader-cache key.
+pub fn nan_scrub() -> bool {
+    scrub::nan_scrub()
+}
+
+/// `VICTORY_SCRUB_KEEP_INT` (on by default): integer-built image-store
+/// channels keep their bits through the NaN scrub ([`lower::scrub_keep_int`]).
+/// Part of the shader-cache key.
+pub fn scrub_keep_int() -> bool {
+    scrub::scrub_keep_int()
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

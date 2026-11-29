@@ -178,9 +178,9 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
         && let Some(t) = texture_layout(desc)
     {
         // As the console: the layout's own alignment unless more is asked
-        // (4 KiB for 4 KiB modes, where PC says 64 KiB). Grand Theft Auto
-        // VI keeps these sizes in its texture tables, and its streaming
-        // asserts when they disagree with the streamed layout.
+        // (4 KiB for 4 KiB modes, where PC says 64 KiB). The title keeps
+        // these sizes in its texture tables, and its streaming asserts when
+        // they disagree with the streamed layout.
         let alignment = desc.alignment.max(t.alignment);
         if !alignment.is_power_of_two() {
             return None;
@@ -571,6 +571,57 @@ fn texture_budget_bytes() -> Option<u64> {
     Some(budget.min(quarter).max(1 << 20))
 }
 
+/// `VICTORY_TEXTURE_CAP_WORLD_ONLY=1` limits mip capping to block-compressed
+/// world textures once the world's written textures are live. Unset (or any
+/// other value) leaves the existing cap for every power-of-two sampled
+/// texture untouched.
+fn cap_world_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEXTURE_CAP_WORLD_ONLY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                threshold_mib = WORLD_TARGET_BYTES >> 20,
+                "world-only texture cap active (VICTORY_TEXTURE_CAP_WORLD_ONLY=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Live bytes of host textures the title writes (render targets, depth and
+/// unordered-access textures). The world's targets take hundreds of MiB;
+/// menus and loading screens stay well below this, so their textures keep
+/// their top mips while the interface is laid out.
+static WRITTEN_TEXTURE_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const WORLD_TARGET_BYTES: u64 = 280 << 20;
+
+/// Whether the world's own targets are up, so capping a sampled texture can
+/// no longer strip the top mips off interface artwork shown before then.
+fn world_targets_active() -> bool {
+    WRITTEN_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed) >= WORLD_TARGET_BYTES
+}
+
+/// BC1–BC7 (and the console's variants): streamed world and material colors,
+/// normals and masks. Uncompressed font, HUD and interface surfaces are not
+/// in these ranges.
+fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Pure guard for the opt-in world-only cap. A texture qualifies only once
+/// the world targets are live, with a BC format, a mip chain of at least four
+/// levels and power-of-two dimensions.
+fn world_only_cap_ok(desc: &ResourceDesc, written_bytes: u64) -> bool {
+    let (w, h) = (desc.width, u64::from(desc.height));
+    written_bytes >= WORLD_TARGET_BYTES
+        && is_bc_format(desc.format)
+        && mip_count(desc) >= 4
+        && w.is_power_of_two()
+        && h.is_power_of_two()
+}
+
 /// The number of top mip levels a capped host texture leaves out.
 ///
 /// Only power-of-two 2D textures the title merely samples qualify. Render
@@ -587,12 +638,16 @@ pub(crate) fn take_texcap() -> (u64, u64) {
     (TEXCAP[0].swap(0, Relaxed), TEXCAP[1].swap(0, Relaxed))
 }
 
-pub(crate) fn texture_mip_drop(desc: &ResourceDesc) -> u32 {
-    let cap = texture_cap();
-    let budget = texture_budget_bytes();
-    if cap.is_none() && budget.is_none() {
-        return 0;
-    }
+/// Pure cap decision shared by the live path and the tests. `written_bytes`
+/// is the live bytes of written host textures; it only matters with
+/// `world_only` on.
+fn mip_drop_decision(
+    desc: &ResourceDesc,
+    cap: Option<u32>,
+    budget: Option<u64>,
+    world_only: bool,
+    written_bytes: u64,
+) -> u32 {
     if desc.dimension != TEXTURE_2D || desc.flags & USES != 0 || desc.sample_count > 1 {
         return 0;
     }
@@ -600,10 +655,32 @@ pub(crate) fn texture_mip_drop(desc: &ResourceDesc) -> u32 {
     if h == 0 || !w.is_power_of_two() || !h.is_power_of_two() {
         return 0;
     }
+    if world_only && !world_only_cap_ok(desc, written_bytes) {
+        return 0;
+    }
     // Console layout size is a close enough estimate of the host allocation
     // for a budget decision; every mip dropped quarters the bytes.
     let bytes = texture_layout(desc).map_or(0, |t| t.size);
-    let drop = mip_drop_for(w, h, mip_count(desc), bytes, cap, budget);
+    mip_drop_for(w, h, mip_count(desc), bytes, cap, budget)
+}
+
+pub(crate) fn texture_mip_drop(desc: &ResourceDesc) -> u32 {
+    let cap = texture_cap();
+    let budget = texture_budget_bytes();
+    if cap.is_none() && budget.is_none() {
+        return 0;
+    }
+    let world_only = cap_world_only();
+    if world_only && !world_targets_active() {
+        return 0;
+    }
+    let drop = mip_drop_decision(
+        desc,
+        cap,
+        budget,
+        world_only,
+        WRITTEN_TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    );
     if drop > 0 {
         TEXCAP[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -981,7 +1058,7 @@ static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::
 
 /// Committed resources get their memory from the title's general
 /// allocator, as on the console, where titles hook it to place graphics
-/// memory themselves (Grand Theft Auto VI places its back buffers in a
+/// memory themselves (the title places its back buffers in a
 /// block of its own and checks they fill it). The runtime names it before
 /// the device exists.
 pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
@@ -1191,6 +1268,9 @@ pub(crate) struct HostTexture {
     /// Top mip levels left out under `VICTORY_TEXTURE_MAX`: host mip `i`
     /// holds the title's mip `i + mip_drop` (0 with no cap).
     pub(crate) mip_drop: u32,
+    /// Bytes contributed to [`WRITTEN_TEXTURE_BYTES`] while this texture
+    /// lives, so the world-only cap can tell when the world's targets exist.
+    written_bytes: u64,
     /// Bytes it takes on the host GPU.
     bytes: u64,
     /// Its contents come from title memory (not host-written).
@@ -1226,6 +1306,7 @@ impl HostTexture {
             staging: std::sync::Mutex::new(None),
             twin: std::sync::OnceLock::new(),
             mip_drop,
+            written_bytes: 0,
             bytes,
             filled,
             used: false.into(),
@@ -1288,6 +1369,9 @@ impl Drop for HostTexture {
     fn drop(&mut self) {
         TEXTURES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         TEXTURE_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        if self.written_bytes > 0 {
+            WRITTEN_TEXTURE_BYTES.fetch_sub(self.written_bytes, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.filled {
             FILLED_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1437,7 +1521,7 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     d.alignment = 0;
     d.flags &= PC_FLAGS;
     // PC refuses depth targets that are also unordered-access (the console
-    // allows both; Grand Theft Auto VI's shadow maps and material depth ask
+    // allows both; the title's shadow maps and material depth ask
     // for it): unordered views of such a texture write its twin
     // (`crate::twin`).
     if d.flags & DEPTH != 0 {
@@ -1727,13 +1811,15 @@ fn make_texture(
         format!("texture {}x{} f{} flags {:#x} @{:#x}", d.width, d.height, d.format, d.flags, texture.as_raw() as usize)
     });
     let initial = crate::host::legal_state(&texture, initial);
-    Some(HostTexture::new(
-        texture,
-        initial,
-        castable_formats,
-        fills(d),
-        mip_drop,
-    ))
+    let mut made = HostTexture::new(texture, initial, castable_formats, fills(d), mip_drop);
+    // A render target, depth or unordered-access texture is part of the
+    // world's footprint when it is live; counts as it is made and given back
+    // when it goes. The threshold keeps menus and loading screens uncapped.
+    if d.flags & USES != 0 {
+        made.written_bytes = made.bytes;
+        WRITTEN_TEXTURE_BYTES.fetch_add(made.written_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    Some(made)
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -1998,7 +2084,7 @@ pub(crate) extern "system" fn create_committed(
     )
 }
 
-/// Device method 0x3f8, inferred from Grand Theft Auto VI's calls
+/// Device method 0x3f8, inferred from the title's calls
 /// (title+0x193e1b4: its back buffers, heap flag "allow display"): the
 /// committed resource creation of the enhanced-barrier interfaces,
 /// `(heap, heap flags, desc1, initial layout, clear value, protected
@@ -2061,7 +2147,7 @@ pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HR
 }
 
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
-/// additions. From Grand Theft Auto VI's call: a resource at a virtual
+/// additions. From the title's call: a resource at a virtual
 /// address the title mapped itself, `(address, desc1, initial barrier
 /// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
@@ -2111,7 +2197,7 @@ pub(crate) extern "system" fn create_at_address(
 }
 
 /// Textures the title placed in its own memory and views without a
-/// resource object (device 0x230, Grand Theft Auto VI's streamed and
+/// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
 /// shortcut: never released (one host texture per distinct address and
@@ -2443,6 +2529,30 @@ mod tests {
     }
 
     #[test]
+    fn world_only_cap_leaves_a_non_bc_atlas_uncapped() {
+        // A 2048² uncompressed font atlas with a full chain would lose top
+        // mips under the old rule; with the world-only switch on it keeps all
+        // of them even after the world's targets are live.
+        let atlas = texture(2048, 2048, 28, 12);
+        let cap = Some(512);
+        assert!(mip_drop_decision(&atlas, cap, None, false, WORLD_TARGET_BYTES) > 0);
+        assert_eq!(mip_drop_decision(&atlas, cap, None, true, WORLD_TARGET_BYTES), 0);
+        assert!(!world_only_cap_ok(&atlas, WORLD_TARGET_BYTES));
+    }
+
+    #[test]
+    fn world_only_cap_guards_format_chain_size_and_world_targets() {
+        let world = texture(2048, 2048, 98, 12); // BC7, 2048², full chain
+        let before_world = WORLD_TARGET_BYTES - 1;
+        assert_eq!(mip_drop_decision(&world, Some(512), None, true, before_world), 0);
+        assert!(mip_drop_decision(&world, Some(512), None, true, WORLD_TARGET_BYTES) > 0);
+        // A short chain and a non-power-of-two banner are left alone too.
+        assert!(!world_only_cap_ok(&texture(2048, 2048, 98, 3), WORLD_TARGET_BYTES));
+        assert!(!world_only_cap_ok(&texture(1920, 1080, 98, 12), WORLD_TARGET_BYTES));
+        assert!(is_bc_format(98) && !is_bc_format(28));
+    }
+
+    #[test]
     fn host_subresource_of_a_dropped_mip_is_none() {
         assert_eq!(host_subresource(0, 3), Some(3));
         assert_eq!(host_subresource(2, 3), Some(1));
@@ -2620,7 +2730,7 @@ mod tests {
         slot::<Custom>(device, 0xd0)(&mut p, device, 1, 1);
         assert_eq!(p.cpu_pages, 1, "default: not CPU-visible");
 
-        // 0x428: a buffer over memory the title owns, as GTA VI asks.
+        // 0x428: a buffer over memory the title owns, as it asks.
         type At = extern "system" fn(
             This,
             u64,

@@ -117,6 +117,8 @@ pub(crate) struct State {
     /// slot, end): taken [`ROOT_VIEW_RUN`] at a time, so that single slots
     /// do not break up the runs fresh tables need.
     root_run: (usize, u32, u32),
+    /// Sampler tables read at computed indices this recording made whole.
+    sampler_tables: SamplerTables,
 }
 
 impl Drop for State {
@@ -135,6 +137,38 @@ const MEMORY_HEAP: usize = crate::memory::OURS;
 
 /// Dynamic slots taken at a time for root views.
 const ROOT_VIEW_RUN: u32 = 256;
+
+/// The most samplers a table read at computed indices makes: the host's
+/// sampler heap has at least this many slots.
+const MAX_COMPUTED_SAMPLERS: u32 = victory_shader::emit::HEAP_SAMPLERS;
+
+/// The most sampler tables one recording notes as made whole. Past them a
+/// further table is made again at each draw that reads it.
+const MAX_LIST_SAMPLER_TABLES: usize = 8;
+
+/// The sampler tables made whole in one recording, each a bound table
+/// handle and its first heap index: a list's later draws skip them. This
+/// is per-list state, given back by [`State::reset`].
+#[derive(Debug, Default)]
+struct SamplerTables {
+    made: [Option<(u64, u32)>; MAX_LIST_SAMPLER_TABLES],
+}
+
+impl SamplerTables {
+    /// Whether the table at `base` in `heap` is still to be made in this
+    /// recording; notes it as made. True every time once
+    /// [`MAX_LIST_SAMPLER_TABLES`] are noted.
+    fn first_use(&mut self, heap: u64, base: u32) -> bool {
+        let key = Some((heap, base));
+        if self.made.contains(&key) {
+            return false;
+        }
+        if let Some(free) = self.made.iter_mut().find(|m| m.is_none()) {
+            *free = key;
+        }
+        true
+    }
+}
 
 /// Dynamic slots taken for root views ([`State::root_view`]) since the last
 /// call.
@@ -193,6 +227,14 @@ fn mesh_draw_budget() -> u64 {
 fn mesh_uav_barrier() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::switch::on_by_default("VICTORY_MESH_UAV_BARRIER"))
+}
+
+/// Whether a sampler table read at computed indices is made whole
+/// (`VICTORY_SAMPLER_TABLE_WHOLE`, on by default). `=0` restores the old
+/// binding, which made only the sampler slots a program's table named.
+fn sampler_table_whole() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on_by_default("VICTORY_SAMPLER_TABLE_WHOLE"))
 }
 
 /// This frame's budget use. Frames come from [`crate::frame::current`], so a
@@ -872,6 +914,60 @@ impl State {
             .find(|h| h.index(handle).is_some())
     }
 
+    /// Makes whole each sampler table a stage reads through a bound sampler
+    /// heap, from the table's base to the heap's end (at most
+    /// [`MAX_COMPUTED_SAMPLERS`]), once per recording. A program reading a
+    /// sampler at an index it computes may read any slot of the table, not
+    /// just the ones a table names, so every slot the title wrote is made.
+    /// At most [`MAX_LIST_SAMPLER_TABLES`] tables are noted per list.
+    ///
+    /// The translated program data does not mark which sampler-table use
+    /// is indexed by a computed value, so this covers every sampler-table
+    /// use a stage names: making a fixed-index table whole is redundant
+    /// but harmless. The views read at computed indices keep the separate
+    /// [`State::tables`] path, unchanged.
+    fn make_sampler_tables(&mut self, used: &[UsedResource], compute: bool) {
+        if !sampler_table_whole() {
+            return;
+        }
+        let mut made = 0u64;
+        for u in used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Sampler && u.root == RootType::Table)
+        {
+            let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(heap) = self.heap_of(*table) else {
+                continue;
+            };
+            if !heap.samplers() {
+                continue;
+            }
+            let Some(base) = heap.index(*table) else {
+                continue;
+            };
+            if !self.sampler_tables.first_use(*table, base) {
+                continue;
+            }
+            let Some(host) = heap.host() else {
+                continue;
+            };
+            let end = heap
+                .count()
+                .min(base.saturating_add(MAX_COMPUTED_SAMPLERS));
+            host.make_sampler_table(base, end, heap.start, heap.step());
+            made += 1;
+        }
+        if made != 0 {
+            static TOTAL: AtomicU64 = AtomicU64::new(0);
+            let n = TOTAL.fetch_add(made, Ordering::Relaxed) + made;
+            if n == made || n.is_power_of_two() {
+                tracing::info!("[ui] sampler tables made={n}");
+            }
+        }
+    }
+
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
@@ -1119,6 +1215,7 @@ impl State {
         self.table_failed = false;
         let made = self.tables(list, &t.used, title_compute);
         self.ambient_tables = made.clone();
+        self.make_sampler_tables(&t.used, title_compute);
         // A depth copy of ours made readable a texture the tables hold
         // (`crate::twin`), with a compute pipeline: this one's again
         // (root arguments are set below).
@@ -3227,6 +3324,25 @@ mod tests {
         assert!(!is_root_view_offset(&entry(RootType::Descriptor, ROOT_SRV_VIEW)));
         assert!(is_root_view(&entry(RootType::Descriptor, ROOT_SRV_VIEW)));
         assert!(!is_root_view(&entry(RootType::Constants, ROOT_VIEW_OFFSET)));
+    }
+
+    /// A sampler table made whole in a recording is skipped by later
+    /// draws. Once the bounded set is full, a further table is made at
+    /// each draw that reads it; a reset gives a new recording an empty set.
+    #[test]
+    fn sampler_tables_dedup_within_a_recording() {
+        let mut tables = SamplerTables::default();
+        assert!(tables.first_use(7, 3));
+        assert!(!tables.first_use(7, 3));
+        assert!(tables.first_use(7, 4));
+        assert!(tables.first_use(8, 3));
+        for i in 0..(MAX_LIST_SAMPLER_TABLES - 3) {
+            assert!(tables.first_use(9, i as u32));
+        }
+        assert!(tables.first_use(10, 0));
+        assert!(tables.first_use(10, 0));
+        tables = SamplerTables::default();
+        assert!(tables.first_use(7, 3));
     }
 
     /// Reads 16 dwords 64 bytes apart from `offset` past the root view

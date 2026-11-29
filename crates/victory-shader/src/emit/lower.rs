@@ -1,4 +1,4 @@
-//! IR to DXIL, one machine instruction at a time (decision 0003).
+﻿//! IR to DXIL, one machine instruction at a time (decision 0003).
 //!
 //! Every register dword is an `i32` (SCC an `i1`); float operations bitcast
 //! their operands. Lane masks exist only as the per-lane booleans of
@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
+use super::scrub::{keep_store_channel, nan_scrub, scrub_keep_int};
+#[cfg(test)]
+use super::scrub::{TEST_SCRUB_KEEP_INT, integer_built};
 use super::shader::{Shader, VIEW_STRIDES, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -407,7 +410,7 @@ pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 struct MemoryEntry {
     handle: V,
     offset: V,
-    /// Block × 4096 + page in the block.
+    /// Block Ã— 4096 + page in the block.
     entry: V,
     block: V,
     /// The level-1 index: address bits 28-39.
@@ -536,6 +539,7 @@ pub(crate) fn join_fix_enabled() -> bool {
         Err(_) => true,
     })
 }
+
 
 /// The dwords an `s_load_dword*` reads.
 fn smem_dwords(name: &str) -> Option<u32> {
@@ -2691,7 +2695,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2π (a last-place difference).
+    /// different constant than 2Ï€ (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -2709,7 +2713,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 × 32-bit product.
+    /// The high dword of a 32 Ã— 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -2723,7 +2727,7 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 Ã— anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
@@ -3431,6 +3435,20 @@ impl<'a> Lower<'a> {
         Ok(self.as_float(x))
     }
 
+    /// Zero an image-store word whose exponent bits 23..30 are all set
+    /// (Inf/NaN). Used by [`nan_scrub`] for float-built channels only: the
+    /// integer-built ones (see [`integer_built`]) keep their bit pattern.
+    fn scrub_nan(&mut self, v: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(v);
+        let exp = self.s.m.i32(0x7F80_0000);
+        let bits = self.s.m.bin(c, Bin::And, x, exp);
+        let is = self.s.m.cmp(c, pred::EQ, bits, exp);
+        let zero = self.s.m.i32(0);
+        let x = self.s.m.select(c, is, zero, x);
+        self.as_float(x)
+    }
+
     /// The values of VGPRs `reg..reg + n` as `inst` reads them.
     fn vgprs(&mut self, inst: &Inst, op: &Operand, n: u8) -> Result<Vec<V>, Why> {
         let Operand::Vector { reg, .. } = *op else {
@@ -3562,7 +3580,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (×64 for st64).
+        // offsets by the element size (Ã—64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -6112,7 +6130,7 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_mad_u64_u32" | "v_mad_i64_i32" => {
-                // 32 × 32 → 64-bit product plus a 64-bit addend (address
+                // 32 Ã— 32 â†’ 64-bit product plus a 64-bit addend (address
                 // arithmetic); the carry out is a lane mask.
                 let signed = name == "v_mad_i64_i32";
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
@@ -8882,10 +8900,12 @@ impl<'a> Lower<'a> {
                 return Err("image store data");
             };
             let mut vals = Vec::new();
+            let mut sources = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
+                sources.push(v);
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
@@ -8898,6 +8918,17 @@ impl<'a> Lower<'a> {
                 } else {
                     self.float_of(v)?
                 });
+            }
+            if nan_scrub() {
+                // Packed radiance and integer masks are bit patterns: an
+                // all-set exponent is their data, not Inf/NaN. Float channels
+                // keep the scrub in either switch position.
+                let keep_int = scrub_keep_int();
+                for (source, x) in sources.into_iter().zip(&mut vals) {
+                    if !keep_store_channel(self.x.p, source, *d16, keep_int) {
+                        *x = self.scrub_nan(*x);
+                    }
+                }
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -9152,7 +9183,7 @@ impl<'a> Lower<'a> {
                         let b = self.s.m.bin(c, Bin::Mul, g[2 * k + 1], g[2 * k + 1]);
                         *l = self.s.m.bin(c, Bin::Add, a, b);
                     }
-                    // FMax, Log (base 2): 0.5 log2(max(|dx|², |dy|²) w²).
+                    // FMax, Log (base 2): 0.5 log2(max(|dx|Â², |dy|Â²) wÂ²).
                     let m = self.binary(35, len2[0], len2[1]);
                     let w2 = self.s.m.bin(c, Bin::Mul, w, w);
                     let m = self.s.m.bin(c, Bin::Mul, m, w2);
@@ -9339,7 +9370,7 @@ impl<'a> Lower<'a> {
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    // operand adds 8 Ã— the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -9491,11 +9522,11 @@ impl<'a> Lower<'a> {
     }
 
     /// The first texel of a gather's footprint along an axis of `size`
-    /// texels at coordinate `u` (bits of a float): floor(u × size − 0.5)
+    /// texels at coordinate `u` (bits of a float): floor(u Ã— size âˆ’ 0.5)
     /// with the product exact and rounded to 1/256 of a texel, half up, as
     /// the hardware does (`gather_level_tests`), i.e.
-    /// (floor(u × size × 512) − 255) >> 9, in 64-bit integers. NaN is 0;
-    /// beyond ±2 every texel of the footprint is outside, as at ±2.
+    /// (floor(u Ã— size Ã— 512) âˆ’ 255) >> 9, in 64-bit integers. NaN is 0;
+    /// beyond Â±2 every texel of the footprint is outside, as at Â±2.
     fn gather_first(&mut self, u: V, size: V) -> V {
         let c = self.cur;
         let f = self.as_float(u);
@@ -9509,7 +9540,7 @@ impl<'a> Lower<'a> {
         let f = self.binary(35, f, lo);
         let f = self.binary(36, f, hi);
         let x = self.as_int(f);
-        // u = m × 2^(e − 150), e at least 1 (denormals).
+        // u = m Ã— 2^(e âˆ’ 150), e at least 1 (denormals).
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k23, kff) = (k(self, 23), k(self, 0xFF));
         let e = self.s.m.bin(c, Bin::LShr, x, k23);
@@ -9521,7 +9552,7 @@ impl<'a> Lower<'a> {
         let bit = self.s.m.select(c, normal, implicit, zero);
         let m = self.s.m.bin(c, Bin::Or, m, bit);
         let e = self.s.m.select(c, normal, e, one);
-        // u × size × 512 = m × size × 2^(e − 141); |u| ≤ 2 keeps e ≤ 128.
+        // u Ã— size Ã— 512 = m Ã— size Ã— 2^(e âˆ’ 141); |u| â‰¤ 2 keeps e â‰¤ 128.
         let k141 = k(self, 141);
         let shift = self.s.m.bin(c, Bin::Sub, k141, e);
         let k63 = k(self, 63);
@@ -11169,7 +11200,10 @@ impl<'a> Lower<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower, packed_half};
+    use super::{
+        TEST_SCRUB_KEEP_INT, Lowered, Numeric, Parts, buffer_format, half_shift,
+        integer_built, keep_store_channel, lower, nan_scrub, packed_half, scrub_keep_int,
+    };
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -12075,5 +12109,78 @@ mod tests {
         for a in [1, 3, 4] {
             assert_eq!(param(a), "- - - - - - - -");
         }
+    }
+
+    /// A short program from machine words, ending in `s_endpgm`.
+    fn word_program(words: &[u32]) -> ir::Program {
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        code.extend_from_slice(&S_ENDPGM.to_le_bytes());
+        ir::build(&code, false, 64).unwrap()
+    }
+
+    /// The last value a program writes (its final data instruction).
+    fn last_written(p: &ir::Program) -> ir::Value {
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| i.writes.last().map(|&(_, v)| v))
+            .last()
+            .expect("a written value")
+    }
+
+    #[test]
+    fn integer_built_sees_packed_bits_not_float_arithmetic() {
+        // v_lshlrev_b32 v4, 16, v2: how a packed word is built.
+        let packed = word_program(&[0x3408_0490]);
+        assert!(
+            integer_built(&packed, last_written(&packed), 0),
+            "a shift builds integer bits"
+        );
+        // v_mul_f32 and v_add_f32: float work stays scrubbable.
+        for word in [0x1008_04F6, 0x0608_08F3] {
+            let float = word_program(&[word]);
+            assert!(
+                !integer_built(&float, last_written(&float), 0),
+                "float arithmetic is not integer bits"
+            );
+        }
+        // v_mov_b32 v5, v4 keeps the packed word's provenance.
+        let moved = word_program(&[0x3408_0490, 0x7E0A_0104]);
+        assert!(integer_built(&moved, last_written(&moved), 0));
+    }
+
+    #[test]
+    fn a_select_is_integer_only_when_both_sides_are() {
+        // v_lshlrev_b32 v4, 16, v2, then v_cndmask_b32 v4, v0, v4, vcc_lo:
+        // v0 is a thread id, not a word the program built as integer, so the
+        // mixed pick keeps its scrub (#364). This is the safety property that
+        // matters: a select with one float/unknown side is still scrubbed.
+        let mixed = word_program(&[0x3408_0490, 0x0208_0900]);
+        assert!(!integer_built(&mixed, last_written(&mixed), 0));
+    }
+
+    #[test]
+    fn keep_int_policy_and_switch() {
+        let before = TEST_SCRUB_KEEP_INT.replace(None);
+        assert!(scrub_keep_int(), "the switch is on by default");
+        assert!(nan_scrub(), "the scrub is on by default too");
+
+        let packed = word_program(&[0x3408_0490]);
+        let source = last_written(&packed);
+        assert!(keep_store_channel(&packed, source, false, true));
+        assert!(
+            !keep_store_channel(&packed, source, false, false),
+            "=0 restores the scrub's zeroing"
+        );
+        assert!(
+            !keep_store_channel(&packed, source, true, true),
+            "a 16-bit half keeps its scrub"
+        );
+
+        TEST_SCRUB_KEEP_INT.set(Some(false));
+        assert!(!scrub_keep_int());
+        TEST_SCRUB_KEEP_INT.set(Some(true));
+        assert!(scrub_keep_int());
+        TEST_SCRUB_KEEP_INT.set(before);
     }
 }

@@ -1339,7 +1339,11 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let draw = DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    check_group_textures_at_draw(draw);
+    #[cfg(not(windows))]
+    let _ = draw;
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1439,16 +1443,157 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// or the CPU has to write first cannot be waited for; nothing to do.
 extern "system" fn wait_value(_: This, _address: u64, _comparison: u32, _reference: u64) {}
 
+/// `VICTORY_BARRIER_GROUPS_LOG=1`: a bounded look at the title's enhanced
+/// barriers (command #146) that changes no state. Read once, default off.
+#[cfg(windows)]
+fn barrier_groups_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_BARRIER_GROUPS_LOG").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Calls to `barrier_groups`, and the total group count they carried.
+#[cfg(windows)]
+static GROUP_BARRIER_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static GROUP_BARRIER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Textures named in a group barrier, with the state the host copy had when
+/// first named: its creation state until a list has been submitted for it.
+/// Holding the copies keeps this safe; the cap keeps it bounded.
+#[cfg(windows)]
+static GROUP_TEXTURES: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            usize,
+            (u32, std::sync::Arc<crate::resource::HostTexture>),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+/// The `D3D12_BARRIER_GROUP` header and the leading words of a texture
+/// barrier, through its `pResource` (offset 24); later words are not read.
+#[cfg(windows)]
+#[repr(C)]
+struct GroupHeader {
+    kind: u32,
+    count: u32,
+    barriers: usize,
+}
+#[cfg(windows)]
+#[repr(C)]
+struct TextureBarrier {
+    _sync: [u32; 2],
+    _access: [u32; 2],
+    _layout: [u32; 2],
+    resource: usize,
+}
+
+/// Notes the textures a title's group barriers name. No state is changed.
+#[cfg(windows)]
+fn note_group_textures(groups: *const u8, count: u32) {
+    if groups.is_null() {
+        return;
+    }
+    const TEXTURE: u32 = 1; // D3D12_BARRIER_TYPE_TEXTURE
+    const MAX_GROUPS: usize = 256;
+    const MAX_BARRIERS: usize = 4096;
+    const MAX_TEXTURES: usize = 4096;
+    // SAFETY: the title passes `count` group headers in this call.
+    let headers = unsafe {
+        std::slice::from_raw_parts(
+            groups.cast::<GroupHeader>(),
+            (count as usize).min(MAX_GROUPS),
+        )
+    };
+    let map = GROUP_TEXTURES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    for g in headers {
+        if g.kind != TEXTURE || g.count == 0 || g.barriers == 0 {
+            continue;
+        }
+        // SAFETY: the title passes the barrier array for this group.
+        let bars = unsafe {
+            std::slice::from_raw_parts(
+                g.barriers as *const TextureBarrier,
+                (g.count as usize).min(MAX_BARRIERS),
+            )
+        };
+        for b in bars {
+            // SAFETY: a resource pointer the title passed to the call.
+            let Some(copy) = crate::resource::host_copy(b.resource as This) else {
+                continue;
+            };
+            let key = std::sync::Arc::as_ptr(&copy) as usize;
+            let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+            if m.len() >= MAX_TEXTURES {
+                return;
+            }
+            m.entry(key).or_insert((
+                copy.state.load(std::sync::atomic::Ordering::Relaxed),
+                copy,
+            ));
+        }
+    }
+}
+
+/// Draws on which the rate-limited look is logged: the first, then every
+/// `period` draws.
+#[cfg(any(windows, test))]
+fn log_at(draw: u64, period: u64) -> bool {
+    draw == 1 || draw % period == 0
+}
+
+/// How many pairs have not left their first state.
+#[cfg(any(windows, test))]
+fn still_at_creation(states: impl IntoIterator<Item = (u32, u32)>) -> usize {
+    states.into_iter().filter(|&(first, now)| first == now).count()
+}
+
+/// At a draw: log, rarely, how many group barriers the title recorded and
+/// whether any texture it named is still where it was when first named.
+#[cfg(windows)]
+fn check_group_textures_at_draw(draw: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !barrier_groups_log() || !log_at(draw, 4096) {
+        return;
+    }
+    let calls = GROUP_BARRIER_CALLS.load(Relaxed);
+    if calls == 0 {
+        return;
+    }
+    let groups = GROUP_BARRIER_COUNT.load(Relaxed);
+    let Some(map) = GROUP_TEXTURES.get() else { return };
+    let m = map.lock().unwrap_or_else(|e| e.into_inner());
+    let stuck = still_at_creation(
+        m.values()
+            .map(|(first, copy)| (*first, copy.state.load(Relaxed))),
+    );
+    tracing::info!(
+        calls,
+        groups,
+        named = m.len(),
+        stuck,
+        "barrier groups: calls, groups, textures named, and those still in their first-seen state at a draw"
+    );
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
+        if barrier_groups_log() {
+            GROUP_BARRIER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            GROUP_BARRIER_COUNT.fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
+            note_group_textures(groups, count);
+        }
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -1456,7 +1601,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -1771,6 +1916,17 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[test]
+    fn barrier_group_log_is_rate_limited_and_counts_only_unchanged_states() {
+        assert!(log_at(1, 4096));
+        assert!(log_at(4096, 4096));
+        assert!(log_at(8192, 4096));
+        assert!(!log_at(2, 4096));
+        assert!(!log_at(4095, 4096));
+        assert_eq!(still_at_creation([(0, 0), (4, 0x40), (8, 8)]), 2);
+        assert_eq!(still_at_creation(std::iter::empty::<(u32, u32)>()), 0);
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the

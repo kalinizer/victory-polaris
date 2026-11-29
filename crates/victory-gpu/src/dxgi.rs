@@ -227,8 +227,56 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The console's mode list: one 4K mode at 60 Hz (Grand Theft Auto VI looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
+const DEFAULT_WIDTH: u32 = 3840;
+const DEFAULT_HEIGHT: u32 = 2160;
+
+/// `VICTORY_DISPLAY_MODE=WIDTHxHEIGHT` (e.g. `1920x1080`) overrides the one
+/// console mode, so the title lays out its interface natively at that size
+/// instead of scaling down from the default 4K mode. Both dimensions must be
+/// positive and within the console's plausible range; a missing, malformed or
+/// out-of-range value keeps the default exactly.
+fn parse_display_mode(raw: &str) -> Option<(u32, u32)> {
+    let raw = raw.trim();
+    let (width, height) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    let width = width.trim().parse::<u32>().ok()?;
+    let height = height.trim().parse::<u32>().ok()?;
+    ((640..=7680).contains(&width) && (360..=4320).contains(&height)).then_some((width, height))
+}
+
+/// The one cached decision every mode enumeration reads. A malformed setting
+/// is reported once, and the effective mode is echoed once in the log.
+fn display_mode() -> (u32, u32) {
+    static MODE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (width, height) = *MODE.get_or_init(|| {
+        let raw = std::env::var("VICTORY_DISPLAY_MODE").unwrap_or_default();
+        match parse_display_mode(&raw) {
+            Some(mode) => mode,
+            None => {
+                if !raw.trim().is_empty() {
+                    tracing::warn!(
+                        value = %raw.trim(),
+                        width = DEFAULT_WIDTH,
+                        height = DEFAULT_HEIGHT,
+                        "invalid VICTORY_DISPLAY_MODE; keeping the default mode"
+                    );
+                }
+                (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+            }
+        }
+    });
+    static REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    REPORTED.get_or_init(|| {
+        tracing::info!(
+            width,
+            height,
+            "[display] mode={width}x{height} (VICTORY_DISPLAY_MODE)"
+        );
+    });
+    (width, height)
+}
+
+/// The console's mode list: one 4K mode at 60 Hz (the title looks for a 120 Hz
+/// one to allow 120 Hz frame intervals), overridden by `VICTORY_DISPLAY_MODE`.
 /// shortcut: fixed mode, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(
@@ -250,9 +298,10 @@ extern "system" fn modes(
         return MORE_DATA;
     }
     *count = 1;
+    let (width, height) = display_mode();
     let mode = Mode {
-        width: 3840,
-        height: 2160,
+        width,
+        height,
         refresh: [60, 1],
         format: 0,
         scanlines: 1, // progressive
@@ -283,7 +332,38 @@ mod tests {
     type Indexed = extern "system" fn(This, u32, *mut This) -> HRESULT;
     type Describe = extern "system" fn(This, *mut AdapterDescription) -> HRESULT;
 
-    /// Minecraft's startup: device → DXGI device (newest first) → adapter →
+    #[test]
+    fn display_mode_parser_accepts_valid_sizes() {
+        assert_eq!(parse_display_mode("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_display_mode(" 1280X720 "), Some((1280, 720)));
+        assert_eq!(parse_display_mode("3840x2160"), Some((3840, 2160)));
+        assert_eq!(parse_display_mode("640x360"), Some((640, 360)));
+        assert_eq!(parse_display_mode("7680x4320"), Some((7680, 4320)));
+    }
+
+    #[test]
+    fn display_mode_parser_rejects_malformed_and_out_of_range_sizes() {
+        for bad in [
+            "",
+            "1920",
+            "x1080",
+            "1920x",
+            "1920x1080x2",
+            "0x1080",
+            "1920x0",
+            "639x1080",
+            "7681x1080",
+            "1920x359",
+            "1920x4321",
+            "-1920x1080",
+            "1920.5x1080",
+            "abcx1080",
+        ] {
+            assert_eq!(parse_display_mode(bad), None, "{bad}");
+        }
+    }
+
+    /// A startup walk: device → DXGI device (newest first) → adapter →
     /// description, factory, first output.
     #[test]
     fn startup_walks_from_device_to_output() {

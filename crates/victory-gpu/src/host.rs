@@ -239,16 +239,25 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
-/// Ends the run on a host GPU failure: what failed, the removal reason and
-/// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
-/// diagnostics build names the command).
+/// Ends the run on a host GPU failure: what failed, the removal reason, the
+/// device-removed data and the debug layer's first error, if any
+/// (`VICTORY_D3D12_DEBUG=1` in a diagnostics build names the command). Every
+/// report carries DRED, including a close/reset/state-prelude failure that
+/// finds the removal before a submission does.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    fail_after(what, &[])
+}
+
+/// As [`fail`], naming the lists that the device-removed breadcrumbs may
+/// match by pointer or by name.
+fn fail_after(what: std::fmt::Arguments, runs: &[&HostList]) -> ! {
+    #[cfg(feature = "diagnostics")]
+    flush_on_device_loss("host failure");
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            text.push_str(&format!("; device removed: {e}"));
-        }
+        let removed = unsafe { host.device.GetDeviceRemovedReason() };
+        text = failure_text(text, removed, || host.removal_data(runs));
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => {
@@ -262,6 +271,123 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// Appends the removal reason and DRED once, and only when the device was
+/// actually removed: a live device has no data to report.
+fn failure_text(
+    mut text: String,
+    removed: windows::core::Result<()>,
+    removal_data: impl FnOnce() -> String,
+) -> String {
+    if let Err(e) = removed {
+        text.push_str(&format!("; device removed: {e}"));
+        text.push_str(&removal_data());
+    }
+    text
+}
+
+/// DXGI codes for a removed, hung or reset device, for which the in-flight
+/// trace is flushed as soon as any thread sees them.
+#[cfg(feature = "diagnostics")]
+fn device_loss_code() -> Option<i32> {
+    let host = host()?;
+    // SAFETY: a plain query.
+    match unsafe { host.device.GetDeviceRemovedReason() } {
+        Ok(()) => None,
+        Err(e) => {
+            let code = e.code();
+            (code == DXGI_ERROR_DEVICE_REMOVED
+                || code == DXGI_ERROR_DEVICE_HUNG
+                || code == DXGI_ERROR_DEVICE_RESET)
+                .then_some(code.0)
+        }
+    }
+}
+
+/// Whether the immediate in-flight trace flush is on: default on in a
+/// diagnostics build. Set `VICTORY_GPU_FAULT_TRACE=0` to turn it off.
+#[cfg(feature = "diagnostics")]
+fn fault_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && crate::switch::on_by_default("VICTORY_GPU_FAULT_TRACE")
+    })
+}
+
+/// A bounded snapshot of the commands in flight on the last submission, so
+/// the failure path (possibly on another thread) can flush them at once
+/// instead of waiting for a capture frame or a watchdog tick that the process
+/// may not survive.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct InFlight {
+    /// Every note the failed lists had, not just the lines kept below.
+    recorded: usize,
+    lines: Vec<String>,
+}
+
+#[cfg(feature = "diagnostics")]
+static IN_FLIGHT: Mutex<InFlight> = Mutex::new(InFlight {
+    recorded: 0,
+    lines: Vec::new(),
+});
+/// Several threads can see the same removal; report the trace only once.
+#[cfg(feature = "diagnostics")]
+static FAULT_TRACE_FLUSHED: AtomicBool = AtomicBool::new(false);
+/// Cap both the number of lines and the length of each line.
+#[cfg(feature = "diagnostics")]
+const TRACE_LINES: usize = 64;
+#[cfg(feature = "diagnostics")]
+const TRACE_TEXT: usize = 200;
+
+/// Bounds the trace lines copied from one list's notes (pure, device-free).
+#[cfg(feature = "diagnostics")]
+fn bound_trace(snapshot: &mut InFlight, list: usize, notes: &[(String, Option<(u64, u64)>)]) {
+    snapshot.recorded = snapshot.recorded.saturating_add(notes.len());
+    for (k, (note, _)) in notes.iter().enumerate() {
+        if snapshot.lines.len() >= TRACE_LINES {
+            break;
+        }
+        snapshot.lines.push(format!(
+            "list {list} [{k}]: {}",
+            note.chars().take(TRACE_TEXT).collect::<String>()
+        ));
+    }
+}
+
+/// Copies the lists' in-flight commands into the bounded snapshot.
+#[cfg(feature = "diagnostics")]
+fn capture_in_flight(runs: &[&HostList]) {
+    let mut snapshot = InFlight::default();
+    for (i, run) in runs.iter().enumerate() {
+        let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+        bound_trace(&mut snapshot, i, &notes);
+    }
+    *IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+}
+
+/// Flushes the in-flight GPU command trace immediately when a thread sees
+/// `0x887A0005/6/7`, before the title ends the run. Always emits a summary, so
+/// "0 in-flight commands" is distinct from a flush that never happened.
+#[cfg(feature = "diagnostics")]
+fn flush_on_device_loss(why: &str) {
+    if !fault_trace_on() || device_loss_code().is_none() {
+        return;
+    }
+    if FAULT_TRACE_FLUSHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let snapshot = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    for line in &snapshot.lines {
+        tracing::error!(target: "victory_gpu::trace", "GPU fault trace ({why}): {line}");
+    }
+    tracing::error!(
+        target: "victory_gpu::trace",
+        "GPU fault trace summary ({why}): {} in-flight commands of {} recorded",
+        snapshot.lines.len(),
+        snapshot.recorded
+    );
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -678,6 +804,111 @@ mod tests {
                 .unwrap();
         node.pCommandListDebugNameA = longer.as_ptr().cast();
         assert!(!list.is_node(&node), "a number that only starts with ours is no match");
+    }
+
+    /// A device-removal report carries DRED exactly once; a live device
+    /// carries no removal data at all.
+    #[test]
+    fn failure_text_appends_removal_data_once_and_only_when_removed() {
+        let reason = windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED);
+        let data = "; page fault at 0x1000; inside [allocation]; breadcrumbs [0/1]";
+        let expected = format!("host list did not close; device removed: {reason}{data}");
+        let text = super::failure_text("host list did not close".into(), Err(reason), || {
+            data.into()
+        });
+        assert_eq!(text, expected);
+        assert_eq!(text.matches(data).count(), 1);
+        let live = super::failure_text("host list did not reset".into(), Ok(()), || {
+            panic!("a live device has no removal data")
+        });
+        assert_eq!(live, "host list did not reset");
+    }
+
+    /// With no removal message, the first error is still the report.
+    #[test]
+    fn removal_cause_without_a_removal_is_the_first_error() {
+        let e = D3D12_MESSAGE_SEVERITY_ERROR;
+        let messages = [
+            (D3D12_MESSAGE_ID(599), e, "first error".to_owned()),
+            (
+                D3D12_MESSAGE_ID(1),
+                D3D12_MESSAGE_SEVERITY_WARNING,
+                "later warning".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            super::removal_cause(&messages).as_deref(),
+            Some("first error")
+        );
+    }
+
+    /// A removal names the errors of the call just before it, not the first
+    /// unrelated error of the submission.
+    #[test]
+    fn a_removal_names_the_call_just_before_it() {
+        let e = D3D12_MESSAGE_SEVERITY_ERROR;
+        let messages = [
+            (
+                D3D12_MESSAGE_ID(599),
+                e,
+                "ID3D12Device::GetResourceAllocationInfo: B5G5R5A1_UNORM unordered".to_owned(),
+            ),
+            (
+                D3D12_MESSAGE_ID(342),
+                e,
+                "ID3D12Device::CreateUnorderedAccessView: B5G5R5A1_UNORM typed".to_owned(),
+            ),
+            (
+                D3D12_MESSAGE_ID(340),
+                e,
+                "ID3D12Device::CreateUnorderedAccessView: no unordered flag".to_owned(),
+            ),
+            (
+                D3D12_MESSAGE_ID_DEVICE_REMOVAL_PROCESS_AT_FAULT,
+                e,
+                "ID3D12Device::RemoveDevice: DXGI_ERROR_INVALID_CALL".to_owned(),
+            ),
+            (
+                D3D12_MESSAGE_ID(1),
+                D3D12_MESSAGE_SEVERITY_WARNING,
+                "later".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            super::removal_cause(&messages).as_deref(),
+            Some(
+                "ID3D12Device::CreateUnorderedAccessView: B5G5R5A1_UNORM typed / \
+                 ID3D12Device::CreateUnorderedAccessView: no unordered flag \
+                 (first error: ID3D12Device::GetResourceAllocationInfo: B5G5R5A1_UNORM unordered)"
+            )
+        );
+        // "possibly at fault" counts as a removal too.
+        let mut possibly = messages.clone();
+        possibly[3].0 = D3D12_MESSAGE_ID_DEVICE_REMOVAL_PROCESS_POSSIBLY_AT_FAULT;
+        assert!(
+            super::removal_cause(&possibly)
+                .unwrap()
+                .contains("CreateUnorderedAccessView")
+        );
+    }
+
+    /// The in-flight trace is bounded in line count and line length, and
+    /// keeps the total for the summary line.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn trace_snapshot_is_bounded() {
+        let notes: Vec<(String, Option<(u64, u64)>)> = (0..super::TRACE_LINES + 10)
+            .map(|i| (format!("{}{i}", "x".repeat(super::TRACE_TEXT + 10)), None))
+            .collect();
+        let mut snapshot = super::InFlight::default();
+        super::bound_trace(&mut snapshot, 3, &notes);
+        assert_eq!(snapshot.recorded, super::TRACE_LINES + 10);
+        assert_eq!(snapshot.lines.len(), super::TRACE_LINES);
+        assert!(snapshot.lines[0].starts_with("list 3 [0]: "));
+        assert_eq!(
+            snapshot.lines[0].len(),
+            "list 3 [0]: ".len() + super::TRACE_TEXT
+        );
     }
 }
 
@@ -1392,6 +1623,8 @@ impl Host {
             .chain(runs.iter().copied())
             .collect();
         let runs = &runs[..];
+        #[cfg(feature = "diagnostics")]
+        capture_in_flight(runs);
         // A frame `crate::capture` lists: every command of every list, in
         // the order the GPU runs them (with `VICTORY_D3D12_DRED`, which
         // notes them).
@@ -1492,6 +1725,8 @@ impl Host {
                 && unsafe { self.device.GetDeviceRemovedReason() }.is_err();
             if removed {
                 removed_in = Some(i);
+                #[cfg(feature = "diagnostics")]
+                flush_on_device_loss(&format!("device removed during list {i}"));
             }
             let _ = (i, started);
         }
@@ -1519,13 +1754,19 @@ impl Host {
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs),
-                removed_during(runs, removed_in)
-            ));
+            #[cfg(feature = "diagnostics")]
+            flush_on_device_loss("device removed after submission");
+            // `fail_after` appends the reason and DRED exactly once, for
+            // every removal report (not just a failed submission).
+            fail_after(
+                format_args!(
+                    "host GPU device removed after a submission of {} lists{}{}",
+                    runs.len(),
+                    last_notes(runs),
+                    removed_during(runs, removed_in)
+                ),
+                runs,
+            );
         }
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
@@ -1756,13 +1997,14 @@ impl Host {
         text
     }
 
-    /// Moves the debug layer's messages into our log; returns the first
-    /// error among them.
+    /// Moves the debug layer's messages into our log; returns the error that
+    /// removed the device if one did ([`removal_cause`]), else the first error
+    /// among them.
     pub(crate) fn log_messages(&self) -> Option<String> {
         let Some(queue) = &self.messages else {
             return None;
         };
-        let mut first_error = None;
+        let mut seen = Vec::new();
         // SAFETY: each message is read into a buffer of the size the queue
         // reports, then the queue is emptied.
         unsafe {
@@ -1779,14 +2021,12 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
-                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
-                        first_error = Some(text.to_owned());
-                    }
+                    seen.push((m.ID, m.Severity, text.to_owned()));
                 }
             }
             queue.ClearStoredMessages();
         }
-        first_error
+        removal_cause(&seen)
     }
 
     /// A host render target view of `resource`, valid until it is recorded.
@@ -1831,6 +2071,49 @@ impl Host {
             handle
         }
     }
+}
+
+/// What to report of the debug layer's messages. When the layer removed the
+/// device (`ID3D12Device::RemoveDevice`, ids 232 and 233): the errors of the
+/// call just before it, then the first error if it was another call's.
+/// Otherwise the first error. A removal often follows errors that do not
+/// remove it, so the first error alone can name the wrong call.
+fn removal_cause(
+    messages: &[(D3D12_MESSAGE_ID, D3D12_MESSAGE_SEVERITY, String)],
+) -> Option<String> {
+    let is_error = |m: &&(D3D12_MESSAGE_ID, D3D12_MESSAGE_SEVERITY, String)| {
+        m.1.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
+    };
+    let first = messages.iter().find(is_error).map(|m| m.2.as_str());
+    let removal = messages.iter().position(|(id, ..)| {
+        *id == D3D12_MESSAGE_ID_DEVICE_REMOVAL_PROCESS_AT_FAULT
+            || *id == D3D12_MESSAGE_ID_DEVICE_REMOVAL_PROCESS_POSSIBLY_AT_FAULT
+    });
+    let Some(at) = removal else {
+        return first.map(str::to_owned);
+    };
+    // The call a message is about: "ID3D12Device::CreateUnorderedAccessView".
+    let call = |text: &str| text.split(':').take(3).collect::<Vec<_>>().join(":");
+    let before: Vec<&str> = messages[..at]
+        .iter()
+        .filter(is_error)
+        .map(|m| m.2.as_str())
+        .collect();
+    let Some(&last) = before.last() else {
+        return first.map(str::to_owned);
+    };
+    // The last run of errors from the same call, not unrelated earlier ones.
+    let from = before
+        .iter()
+        .rposition(|t| call(t) != call(last))
+        .map_or(0, |i| i + 1);
+    let mut text = before[from..].join(" / ");
+    if let Some(first) = first
+        && !before[from..].contains(&first)
+    {
+        text.push_str(&format!(" (first error: {first})"));
+    }
+    Some(text)
 }
 
 impl HostList {
@@ -2008,9 +2291,14 @@ impl HostList {
             };
             #[cfg(not(feature = "diagnostics"))]
             let last = String::new();
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid{detail}{last}"
-            ));
+            #[cfg(feature = "diagnostics")]
+            capture_in_flight(&[self]);
+            fail_after(
+                format_args!(
+                    "a host command list did not close ({e}): a command recorded into it was invalid{detail}{last}"
+                ),
+                &[self],
+            );
         }
     }
 
@@ -2047,7 +2335,10 @@ impl HostList {
                 .and_then(|()| self.list.Reset(&self.allocator, None))
         };
         if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
+            fail_after(
+                format_args!("a host command list did not reset ({e})"),
+                &[self],
+            );
         }
     }
 
@@ -2238,7 +2529,12 @@ impl HostList {
             })
         };
         if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+            #[cfg(feature = "diagnostics")]
+            capture_in_flight(&[self]);
+            fail_after(
+                format_args!("a host state prelude did not record ({e})"),
+                &[self],
+            );
         }
         list.cast().ok()
     }

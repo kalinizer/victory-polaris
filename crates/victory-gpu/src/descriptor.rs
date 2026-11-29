@@ -110,6 +110,16 @@ impl Heap {
         let index = at / step;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+
+    /// How many descriptors the title's heap holds.
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
+    /// Bytes between two descriptors of this heap's kind.
+    pub(crate) fn step(&self) -> u32 {
+        increment(self.desc.kind).unwrap_or(0)
+    }
 }
 
 const VIEWS_KIND: u32 = 0;

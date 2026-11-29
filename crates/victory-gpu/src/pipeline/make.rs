@@ -217,6 +217,12 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
+    // A shader the host is told to skip must never reach the compiler from
+    // the early list either (BigCheese 227eb03). The skip list works in every
+    // build, so this guard is not diagnostics-only.
+    if super::is_skipped_many(&p.shaders) {
+        return;
+    }
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, false);

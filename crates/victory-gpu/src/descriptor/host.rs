@@ -726,6 +726,18 @@ impl HostHeap {
         Some(view)
     }
 
+    /// Makes every sampler of the table at `base` up to `end` from what the
+    /// title wrote in its heap (`title_start`, `step`), for a draw. A
+    /// program that reads a sampler table at an index it computes may read
+    /// any slot in the range, not just the ones a table names; a slot the
+    /// title wrote but no draw bound would otherwise stay null. Slots past
+    /// the host heap are reported and skipped by `mirror`.
+    pub(crate) fn make_sampler_table(&self, base: u32, end: u32, title_start: u64, step: u32) {
+        for index in base..end {
+            self.mirror(index, title_start + u64::from(index) * u64::from(step), true);
+        }
+    }
+
     /// The view host slot `index` was made from, in a few words, with the
     /// title and host addresses of a buffer view (diagnostics). "null" for
     /// a slot never made or left null.
