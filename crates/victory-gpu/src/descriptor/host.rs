@@ -1444,9 +1444,14 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
+                // A view of the same resource shader views get, so what a
+                // dispatch writes into a placed texture is what later passes
+                // read (`VICTORY_PLACED_UAV=1`; default off so the baseline
+                // "not mirrored" null path is byte-for-byte unchanged).
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if let Some(view) = placed_unordered(address, resource, desc) {
+                    return make(&view, at);
+                }
                 once!(dimension = resource[0], "placed unordered texture view not mirrored");
                 return None;
             }
@@ -1482,6 +1487,36 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let texture = crate::resource::texture_at(address, resource)?;
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
+
+/// Unordered access to a texture the title placed itself, mirroring the view
+/// shader views of that texture get, so compute writes are read by later
+/// passes. Off by default (`VICTORY_PLACED_UAV=1` opts in) so the baseline
+/// "not mirrored" null path is unchanged. The title's own description is
+/// taken as it is: a texture not declared with unordered access keeps its
+/// host copy refreshed from title memory and cannot take the view.
+fn placed_unordered(address: u64, resource: &[u32; 14], desc: &[u32; 16]) -> Option<View> {
+    const UNORDERED: u32 = 4;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_PLACED_UAV").as_deref() == Ok("1")) {
+        return None;
+    }
+    if resource[12] & UNORDERED == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                dimension = resource[0],
+                "placed unordered texture view of a texture declared without unordered access: left null"
+            )
+        });
+        return None;
+    }
+    let texture = crate::resource::texture_at(address, resource)?;
+    PLACED_UAVS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(View::Unordered(texture as usize, 0, desc[..10].try_into().ok()))
+}
+
+/// Unordered views of placed textures mirrored since the start.
+pub(crate) static PLACED_UAVS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
