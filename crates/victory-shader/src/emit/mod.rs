@@ -257,6 +257,29 @@ pub fn join_fix_enabled() -> bool {
     lower::join_fix_enabled()
 }
 
+/// Programs whose container hash the host's AMD GCN compiler crashes on.
+///
+/// `VICTORY_GCN_SKIP=<hash>,...` names 16-hex-digit BLAKE3 container hashes
+/// to refuse before the driver sees them; a crash there otherwise costs the
+/// whole process. The list is **empty unless the variable is set**, so the
+/// default build is byte-for-byte unchanged (baseline `6c6952e`). Hashes are
+/// only honoured on a 64-lane-minimum GCN host, the only one that runs into
+/// this compiler class. Callers check this before any cache lookup, so a
+/// refused program is never served from a cache made with a different list.
+pub fn gcn_skip_refuses(hash: &str) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        std::env::var("VICTORY_GCN_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| h.to_ascii_lowercase())
+            .collect()
+    });
+    cfg!(feature = "diagnostics") && !skip.is_empty() && skip.iter().any(|h| h == hash)
+}
+
 /// `VICTORY_NAN_SCRUB` (on by default): image-store Inf/NaN words are zeroed
 /// ([`lower::nan_scrub`]). Part of the shader-cache key.
 pub fn nan_scrub() -> bool {
