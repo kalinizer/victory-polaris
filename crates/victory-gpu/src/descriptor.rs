@@ -531,6 +531,82 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
 }
 
+/// Whether placed SRV/UAV resource and view descriptions zero ABI padding
+/// and inactive union words before being recorded as a view shape
+/// (`VICTORY_PLACED_NORMAL=1`; default off so the baseline representation is
+/// byte-for-byte unchanged). The title leaves garbage in those words, so one
+/// texture viewed twice can make two shapes and two host lookups.
+fn placed_normal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_NORMAL").as_deref() == Ok("1"))
+}
+
+/// Canonical placed resource description: copy only initialized fields;
+/// words 1 and 13 are ABI padding the title leaves undefined.
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    if !placed_normal() {
+        return words(desc);
+    }
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    let mut fields = [0; 14];
+    // SAFETY: the caller supplies a possibly unaligned 56-byte ResourceDesc.
+    unsafe {
+        fields[0] = src.read_unaligned();
+        fields[2..13].copy_from_slice(&src.add(2).cast::<[u32; 11]>().read_unaligned());
+    }
+    Some(fields)
+}
+
+/// Canonical placed view description. The first ten words are the host view
+/// description; words 10.. carry the address and console metadata, kept as is.
+/// Unknown dimensions and inconsistent buffer/resource kinds keep the original
+/// representation. Reads only the active union member for known kinds.
+fn placed_view_words(
+    desc: *const [u32; 16],
+    unordered: bool,
+    resource_kind: u32,
+) -> Option<[u32; 16]> {
+    if !placed_normal() {
+        return words(desc);
+    }
+    if desc.is_null() {
+        return None;
+    }
+    let src = desc.cast::<u32>();
+    // SAFETY: the caller supplies a possibly unaligned 64-byte description.
+    let dimension = unsafe { src.add(1).read_unaligned() };
+    let (start, used) = if unordered {
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, USED.get(dimension as usize).copied())
+    } else {
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (4, USED.get(dimension as usize).copied())
+    };
+    let Some(used) = used.filter(|_| {
+        dimension != 0
+            && (1..=4).contains(&resource_kind)
+            && (resource_kind == 1) == (dimension == 1)
+    }) else {
+        return words(desc);
+    };
+    let mut fields = [0; 16];
+    // SAFETY: all reads lie within the supplied description.
+    unsafe {
+        fields[..if unordered { 2 } else { 3 }]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, out)| *out = src.add(i).read_unaligned());
+        for i in start..start + used {
+            fields[i] = src.add(i).read_unaligned();
+        }
+        fields[10..].copy_from_slice(&src.add(10).cast::<[u32; 6]>().read_unaligned());
+    }
+    Some(fields)
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     if let Some([lo, hi, size, _]) = words(desc) {
@@ -570,7 +646,9 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let Some(resource) = placed_resource_words(resource)
+        && let Some(desc) = placed_view_words(desc, false, resource[0])
+    {
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -581,7 +659,9 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let Some(resource) = placed_resource_words(resource)
+        && let Some(desc) = placed_view_words(desc, true, resource[0])
+    {
         record(handle, View::Placed(true, resource, desc));
     }
 }

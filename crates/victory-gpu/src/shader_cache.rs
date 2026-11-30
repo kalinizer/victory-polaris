@@ -92,6 +92,16 @@ fn key(translator: &str, encoding: &[u8], limit: u32, join_fix: bool, guarded: b
 /// there is one, and whether it came from there. Mesh programs translate
 /// in `mesh` mode, which has entries of its own.
 pub fn host_shader(container: &[u8], mesh: MeshMode) -> (Result<HostShader, String>, bool) {
+    // A program the host's AMD compiler crashes on is refused before the
+    // driver sees it, and before a cache made without the list can serve it.
+    // Off unless VICTORY_GCN_SKIP names hashes (diagnostic builds only).
+    let hash = blake3::hash(container).to_hex();
+    if victory_shader::emit::gcn_skip_refuses(&hash[..16]) {
+        return (
+            Err("a program the host's GCN compiler crashes on (VICTORY_GCN_SKIP)".into()),
+            false,
+        );
+    }
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
     let options = victory_shader::emit::Options {
