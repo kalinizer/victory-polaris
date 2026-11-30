@@ -17,41 +17,48 @@ getting the dump to run on a machine the upstream project does not target:
 Everything below comes from actually running the game on that machine. It is
 not a claim about other hardware.
 
-## Status (2026-11-28, latest run)
+## Status (2026-11-30, latest run)
 
-**Not playable, but much closer: characters now render, the sky and clouds are
-full color, the peak frame rate is ~3–4 fps (was ~1 fps), and there have been
-no OOM crashes in the last 18 cycles.** The ground and world geometry are
-still mostly black, and the pause menu is still a blurred gradient. The user's
-own screenshots on the live window are the source of the visual claims below;
-the dumps/captures show individual render targets, not a composited 3D frame.
+**The 3D world renders.** The float material depth fix (console material-depth
+formats hosted as 32-bit float, with the exact
+`asuint((float)u * asfloat(0x37800080))` conversion) restored the lit HDR image:
+in-process telemetry confirms real gameplay (hundreds of samples at ~1 fps with
+1,000+ draws/frame), clearly distinct from the 30 fps / 1-draw splash plane.
+
+**Not visually confirmed.** Render-target dumps are not proof - the full-color
+2D captures are the composited splash/loading plane, not the 3D world. Only a
+live-window observation of the gameplay stretch counts. The image seen so far
+is poorly exposed (blown highlights, dark ground); the cause is in the title's
+own tonemap/exposure, not the host compositor (which only saturates).
 
 | Stage | Observed on this machine (latest) |
 |---|---|
-| Boot, first-boot screens, profile/save | works (needs scripted keys, see below) |
+| Boot, first-boot screens, profile/save | works (needs scripted keys) |
 | Intro cinematic audio, sound, music, ambience | works |
-| 2D presentation planes (splash, loading art, cutscenes) | full color, including a boat cutscene with a character |
-| 3D world | character models render (dark silhouettes against the sky), full-color clouds/skies; **ground and buildings still black** |
-| Menus / HUD text | still a blurred gradient with no text; navigation works by sound. Saved screen size was 3840×2160 on a 1920×1080 display; `VICTORY_UI_RESOLUTION=1920x1080` patches the user-data `settings.xml` but triggers a suspend/resume that ends the title — it is off by default now |
-| World geometry submitted | 600–1,000 draws/frame at gameplay (up to ~5,600 in earlier runs); emulated mesh pipelines active |
-| Indirect mesh draws | the per-frame budget (4096) and bounded sink pool eliminated the ~4,000 dropped draws/frame; the remaining skips are 11–12 per frame |
-| Frame rate | **~2–4 fps**, peak ~4 fps — a real improvement from ~1 fps |
-| Memory | 13.3–14.0 GB RAM used (84–89% of 16 GB), 7.3–7.4 GB GPU memory, dedicated 4.2–4.3/8.0 GB; no OOM in the last 18 cycles. Earlier OOM classes (1 MiB root-view sinks, unlimited refresh, mip-heavy textures) are fixed |
-| Root-view pressure | buffer copies refused by the card-budget **0** (was ~4,700/frame); outside-buffer root views 1,141 (was ~8,600); windows refused 3,245 (was ~33,800); null raw views 256/frame (was 2,048); loose windows at the 256 ceiling. The remaining black ground now looks like missing indirect light rather than missing geometry |
+| 2D presentation planes (splash, loading art, cutscenes) | full color |
+| 3D world | renders in full color (lit HDR target non-zero at gameplay); exposure/appearance unverified by eye |
+| Menus / HUD text | still a blurred gradient with no text; navigation works by sound. `VICTORY_UI_RESOLUTION=1920x1080` patches the settings but triggers a suspend/resume that ends the title - off by default |
+| World geometry submitted | ~1,000-4,500 draws/frame at gameplay; emulated mesh pipelines active |
+| Indirect mesh draws | the per-frame budget and bounded sink pool eliminated the ~4,000 dropped draws/frame |
+| Frame rate | ~1-2 fps at gameplay; ~30 fps on the splash plane |
+| Memory | ~7-9.5 GB working set; device removal recurs intermittently under root-view pressure - not fully solved |
+| Shader cache | 25,985 containers (the title's whole pack); the larger figure some launchers show is an accumulated count across cache keys, not more shaders in this pack |
 
-Latest diagnostic counters from the gameplay window:
+Diagnostics and tooling in this tree:
 
-- `root-constant dword 4s/frame` — the RX 580 fix is active; 11 post-process
-  shaders that were being dropped every frame now get their constants.
-- barycentric capability probe — added, log-only; tells us whether
-  `BarycentricsSupported=false` explains any remaining PSO refusals.
-- `shader does not translate` — down to a handful of compute/pixel programs with
-  lane-mask/barycentric gaps; the barycentric live-join fix (`VICTORY_JOIN_FIX`)
-  targets hash `98bd9f9ae5f9c7e3`.
+- in-process observer (`VICTORY_OBSERVE=1`): per-second telemetry, stage
+  classification (splash/gameplay), anomaly records, adaptive autoplay
+  (`VICTORY_AUTOPLAY=1`), and a gradable report - no PNG interpretation needed.
+- `VICTORY_PIPELINE_WORKERS=<n>` caps concurrent DXC compiles (AMD driver faults
+  at high concurrency).
+- `VICTORY_GUARDED_DESCRIPTORS`, `VICTORY_DISPLAY_MODE`, NaN scrub, cell-cover
+  reuse, and the translator fixes are all opt-in or default-off where noted.
+- shader does not translate: down to a handful of compute/pixel programs with
+  lane-mask/barycentric gaps; 7 compute programs are refused at runtime (no fix
+  found upstream for these classes).
 
-Run with 60-minute cycles (`E:\gtaxbox-tools\autoloop.ps1`) because the title
-takes ~20–35 minutes of scripted keys to get through the intro/cutscenes to
-gameplay; 25-minute runs were cut off before reaching it.
+Run long cycles (~45-60 min) because the title takes ~10-35 minutes of scripted
+keys to get through the intro/cutscenes to gameplay; short runs never reach it.
 
 ## Why this fork exists
 
