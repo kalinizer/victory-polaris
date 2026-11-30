@@ -346,9 +346,11 @@ Switches below are off when unset or `0`, unless the row says otherwise.
 | `VICTORY_D3D12_GBV=1` | GPU-based validation (slow) |
 | `VICTORY_D3D12_DRED=1` | allocation and commands in flight on a GPU failure |
 | `VICTORY_SKIP_PIPELINES=<hash>,...` | omit draws/dispatches containing a 16-digit shader hash |
+| `VICTORY_GCN_SKIP=<hash>,...` | diagnostic builds only: refuse 16-digit container hashes before the host's AMD GCN compiler sees them (a crash there costs the whole process). Unset = no refusals; baseline unchanged |
 | `VICTORY_GPU_TIMING=1` | time each list separately; slow lists logged with slowest commands |
 | `VICTORY_TRACE_SHADERS=<hash>,...` | with DRED, log every use of a shader with its bindings |
 | `VICTORY_D3D12_WARP=1` | software adapter (slow; diagnostic only here) |
+| `VICTORY_DEBUG_NULL_VIEWS=1` | diagnostic builds only: 2D texture slots that would read zeros read a checkerboard — magenta where the title wrote a view the host cannot show, cyan where there is no view at all; distinguishes a missing texture from a surface lit/drawn black. Off by default |
 | `VICTORY_PIPELINE_LOG=<file>` | a line per title pipeline created/first used/made or loaded |
 | `VICTORY_PREBUILD_KEYS=<file>` | list pack keys without making anything |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | cap translated loop iterations per lane (own cache entries) |
@@ -376,6 +378,8 @@ Switches below are off when unset or `0`, unless the row says otherwise.
 | `VICTORY_PRESENT_SHADER_COMBINE=1` | for exactly two planes, combine scene and UI in one shader draw (mip 0, saturated premultiplied alpha, opaque output) instead of two draws with target blending |
 | `VICTORY_CARD_BUFFERS_MB=<n>` | cap on host copies of title buffers |
 | `VICTORY_CARD_BUFFERS_MIN_KB=<n>` | copies smaller than this bypass the cap — set low to make the cap effective |
+| `VICTORY_PLACED_UAV=1` | opt-in: mirror an unordered view of a texture the title placed itself onto the same resource shader views get, so compute writes are read by later passes instead of going to a null slot. `=0`/unset keeps the baseline "not mirrored" null path |
+| `VICTORY_PLACED_NORMAL=1` | opt-in: zero ABI padding and inactive union words of placed SRV/UAV resource and view descriptions before recording a view shape, so one texture viewed twice does not make two shapes/lookups. Unset keeps the baseline representation |
 | `VICTORY_SNAPSHOT_POOL_MIB=<n>` | snapshot buffers kept for reuse (default 512 MiB, was hardcoded 2 GiB; 0 disables reuse) — lowers resident memory on 16 GB machines |
 | `VICTORY_XMEM_WATCH_FILTER=1` | opt-in (default **off**) XMem write-watch filter: leaves CPU-only, `PAGE_GRAPHICS_NOACCESS`/`READONLY`, host read-only/no-access and `XMEM_MAPPABLE` reservations unwatched; GPU copy-backs of `PAGE_GRAPHICS_READONLY` memory are skipped. Unwatched ranges a host copy takes are copied whole on refresh, so A/B the frame log (`xmem watch filter: … ranges skipped …`) before keeping it on |
 | `VICTORY_IDLE_RECLAIM=0` | turn off the periodic release of idle title-memory shadow windows (on by default; reclaim starts past **half** of `VICTORY_CARD_BUFFERS_MB`, or at the window ceiling, and then drops every unused window) |
